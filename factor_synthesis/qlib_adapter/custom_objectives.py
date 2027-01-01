@@ -55,7 +55,7 @@ class QlibCustomObjectives:
     SHARPE_CONFIG = {
         "temperature": 1.0,  # Softmax temperature (lower = sharper selection)
         "top_pct": 0.2,      # Approximate top percentage for selection
-        "min_group_size": 5, # Minimum stocks per group to compute Sharpe
+        "min_group_size": 2, # Minimum stocks per group to compute Sharpe
     }
     
     @classmethod
@@ -549,7 +549,7 @@ class QlibCustomObjectives:
         hess = np.zeros(len(preds), dtype=float)
         
         config = QlibCustomObjectives.SHARPE_CONFIG
-        min_group_size = config.get("min_group_size", 5)
+        min_group_size = max(2, int(config.get("min_group_size", 2)))
         
         current_idx = 0
         for g_size in groups:
@@ -564,25 +564,12 @@ class QlibCustomObjectives:
                 g_grad, g_hess = QlibCustomObjectives._global_sharpe_loss(
                     g_preds, g_labels, g_weights
                 )
-            elif g_weights is not None and not np.any(g_weights):
-                g_grad = np.zeros(g_size, dtype=float)
-                g_hess = np.zeros(g_size, dtype=float)
             elif g_weights is not None:
-                # Normalize small-group weights to unit positive mean before Pearson
-                # fallback, then rescale (grad, hess) by that mean to preserve Sharpe's
-                # sample-weight unit across mixed groups.
-                w_arr = np.asarray(g_weights, dtype=float)
-                w_scale = float(np.mean(w_arr[w_arr > 0]))
-                g_grad, g_hess = QlibCustomObjectives._global_pearson_loss(
-                    g_preds, g_labels, w_arr / w_scale
-                )
-                g_grad = g_grad * w_scale
-                g_hess = g_hess * w_scale
+                g_grad = np.zeros(g_size, dtype=float)
+                g_hess = np.asarray(g_weights, dtype=float).copy()
             else:
-                # For small groups, use IC loss as fallback
-                g_grad, g_hess = QlibCustomObjectives._global_pearson_loss(
-                    g_preds, g_labels, None
-                )
+                g_grad = np.zeros(g_size, dtype=float)
+                g_hess = np.ones(g_size, dtype=float)
             
             grad[slc] = g_grad
             hess[slc] = g_hess
@@ -640,7 +627,7 @@ class QlibCustomObjectives:
                 g_preds = preds[slc]
                 g_labels = labels[slc]
                 
-                if g_size >= 3:
+                if g_size >= 2 and np.isfinite(g_preds).all() and not np.all(g_preds == g_preds[0]):
                     # Select top-K stocks
                     k = max(1, int(g_size * top_pct))
                     top_k_idx = np.argsort(g_preds)[-k:]
@@ -663,6 +650,8 @@ class QlibCustomObjectives:
         else:
             # Global top-K Sharpe (single cross-section)
             n = len(preds)
+            if n < 2 or not np.isfinite(preds).all() or np.all(preds == preds[0]):
+                return 'sharpe', 0.0, True
             k = max(1, int(n * top_pct))
             top_k_idx = np.argsort(preds)[-k:]
             

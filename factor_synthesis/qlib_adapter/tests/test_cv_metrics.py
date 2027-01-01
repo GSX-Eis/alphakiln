@@ -467,3 +467,66 @@ def test_r2_is_scale_invariant_for_nonconstant_truth():
         assert evaluator.evaluate(truth, truth, dates) == 1.
         assert evaluator.evaluate(truth + scale, truth, dates) == pytest.approx(.5)
         assert evaluator.evaluate(truth, np.full(5, scale), dates) == 0.
+
+
+def test_nere3886_regression_r2_sample_weight_matches_sklearn():
+    from sklearn.metrics import r2_score
+    from factor_synthesis.qlib_adapter.cv_metrics import regression_r2
+
+    y_true = np.array([1.0, 2.0, 3.0, 4.0, 50.0])
+    y_pred = np.array([1.1, 1.9, 3.1, 3.9, 0.0])
+
+    # Downweighting the outlier validation point matches sklearn within 1e-12.
+    for weights in (
+        np.array([1.0, 1.0, 1.0, 1.0, 0.01]),
+        np.array([1.0, 2.0, 3.0, 4.0, 0.0]),
+        np.array([0.5, 1.5, 2.5, 3.5, 1e-4]) * 1e4,
+    ):
+        actual = regression_r2(y_true, y_pred, sample_weight=weights)
+        expected = float(r2_score(y_true, y_pred, sample_weight=weights))
+        assert actual == pytest.approx(expected, abs=1e-12)
+
+    # Weight scale invariance & extreme target scale invariance.
+    w = np.array([1.0, 2.0, 3.0, 4.0, 0.01])
+    assert regression_r2(y_true, y_pred, sample_weight=w) == pytest.approx(
+        regression_r2(y_true, y_pred, sample_weight=w * 7.5), abs=1e-12
+    )
+    assert regression_r2(y_true * 1e-100, y_pred * 1e-100, sample_weight=w) == pytest.approx(
+        regression_r2(y_true, y_pred, sample_weight=w), abs=1e-12
+    )
+
+    # Constant active targets, all-zero weights, and invalid weight validation.
+    assert regression_r2(np.array([2.0, 2.0, 99.0]), np.array([2.0, 2.0, 0.0]), sample_weight=[1.0, 1.0, 0.0]) == 1.0
+    assert regression_r2(np.array([2.0, 2.0, 99.0]), np.array([2.0, 3.0, 0.0]), sample_weight=[1.0, 1.0, 0.0]) == 0.0
+    assert np.isnan(regression_r2(y_true, y_pred, sample_weight=np.zeros_like(y_true)))
+    for bad_w in ([-1.0, 1.0, 1.0, 1.0, 1.0], [np.nan, 1.0, 1.0, 1.0, 1.0], [1.0, 1.0]):
+        with pytest.raises(ValueError, match="sample_weight"):
+            regression_r2(y_true, y_pred, sample_weight=bad_w)
+
+
+@pytest.mark.parametrize("metric", ["mse", "rmse", "ic", "top_k", "topk_return", "deflated_sharpe", "net_topk_dsr"])
+@pytest.mark.parametrize(
+    "cfg",
+    [
+        {"frequency": "5m"},
+        {"frequency": "1w"},
+        {"frequency": "1d", "periods_per_year": 252, "label_definition": {"mode": "next_rebalance_close"}},
+    ],
+)
+def test_nere3886_cv_evaluator_non_annualized_and_rmse_truncation(metric: str, cfg: dict):
+    dates = pd.to_datetime(["2025-01-02"] * 6 + ["2025-01-03"] * 6)
+    instruments = np.tile([f"S{i}" for i in range(6)], 2)
+    y_pred = np.tile(np.arange(6.0), 2)
+    y_true = np.tile(np.array([50.0, -50.0, 40.0, 3.0, 4.0, 5.0]), 2)
+    evaluator = CVMetricEvaluator(metric, cfg)
+    score = evaluator.evaluate(y_pred, y_true, dates, instruments)
+    assert np.isfinite(score)
+
+    if metric in ("mse", "rmse") and cfg == {"frequency": "5m"}:
+        eval_trunc = CVMetricEvaluator(metric, {"eval_truncate_bottom_pct": 0.5})
+        trunc_score = eval_trunc.evaluate(y_pred, y_true, dates, instruments)
+        assert trunc_score == pytest.approx(0.0, abs=1e-12)
+        assert trunc_score > score
+        assert CVMetricEvaluator(metric, {"eval_truncate_bottom_pct": None}).truncate_bottom_pct == 0.0
+        with pytest.raises(ValueError, match="eval_truncate_bottom_pct"):
+            CVMetricEvaluator(metric, {"eval_truncate_bottom_pct": True})

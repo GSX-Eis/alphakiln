@@ -450,7 +450,7 @@ def test_topk_sharpe_real_lgb_dataset_small_group_float64_scale_invariance(
     small_mode: str,
     zero_idx: int | None,
 ) -> None:
-    """NERE-3581 (B2): real lgb.Dataset weight=1 folds to None with float32 labels; scaling preserves step & grad."""
+    """NERE-3581 + NERE-3886: small group (g_size=3) uses Sharpe directly with float64 weight-scale invariance; Pearson keeps float64 parity."""
     x = np.arange(16.0).reshape(8, 2)
     p = np.array(preds, dtype=float)
     base_w = np.ones(8, dtype=float)
@@ -476,36 +476,32 @@ def test_topk_sharpe_real_lgb_dataset_small_group_float64_scale_invariance(
     np.testing.assert_allclose(gs, scale * g1, rtol=1e-12, atol=1e-12, err_msg=case_id)
     np.testing.assert_allclose(hs, scale * h1, rtol=1e-12, atol=1e-12, err_msg=case_id)
 
-    pos_small = base_w[5:] > 0.0
+    # Small group (size 3 >= 2) matches _global_sharpe_loss directly (no Pearson fallback).
+    ds_ref = lgb.Dataset(
+        x, label=labels, group=[5, 3], weight=base_w,
+        params={"verbosity": -1, "num_threads": 1, "min_data_in_bin": 1},
+    ).construct()
+    ref_g_small, ref_h_small = QlibCustomObjectives._global_sharpe_loss(
+        p[5:], ds_ref.get_label()[5:], base_w[5:]
+    )
+    np.testing.assert_allclose(g1[5:], ref_g_small, rtol=1e-12, atol=1e-12, err_msg=case_id)
+    np.testing.assert_allclose(h1[5:], ref_h_small, rtol=1e-12, atol=1e-12, err_msg=case_id)
+
+    # Also keep NERE-3581 float64 precision parity coverage for _global_pearson_loss on float32 labels.
+    lbl_f32 = np.asarray(labels[5:], dtype=np.float32)
+    w_small = base_w[5:]
+    pos_small = w_small > 0.0
+    gp1, hp1 = QlibCustomObjectives._global_pearson_loss(p[5:], lbl_f32, w_small)
+    gp64, hp64 = QlibCustomObjectives._global_pearson_loss(p[5:], lbl_f32.astype(np.float64), w_small)
+    assert np.isfinite(gp1).all() and np.isfinite(hp1).all(), case_id
+    np.testing.assert_allclose(gp1, gp64, rtol=1e-12, atol=1e-12, err_msg=case_id)
+    np.testing.assert_allclose(hp1, hp64, rtol=1e-12, atol=1e-12, err_msg=case_id)
     if small_mode == "degenerate":
-        np.testing.assert_array_equal(g1[5:], 0.0)
-        np.testing.assert_array_equal(gs[5:], 0.0)
-        np.testing.assert_allclose(h1[5:], base_w[5:], rtol=0.0, atol=0.0, err_msg=case_id)
-        np.testing.assert_allclose(hs[5:], scale * base_w[5:], rtol=1e-12, atol=0.0, err_msg=case_id)
+        np.testing.assert_array_equal(gp1, 0.0)
     elif small_mode == "affine":
-        np.testing.assert_allclose(g1[5:], 0.0, rtol=0.0, atol=1e-12, err_msg=case_id)
-        np.testing.assert_allclose(gs[5:], 0.0, rtol=0.0, atol=1e-12, err_msg=case_id)
-        w_small = base_w[5:]
-        p_small = p[5:]
-        w_norm = w_small / np.mean(w_small[pos_small])
-        p_mean = np.average(p_small, weights=w_norm)
-        var_p = float(np.sum(w_norm * (p_small - p_mean) ** 2))
-        expected_h1 = w_small / (var_p + 1e-8)
-        np.testing.assert_allclose(
-            h1[5:][pos_small], expected_h1[pos_small], rtol=1e-12, atol=0.0, err_msg=case_id
-        )
-        np.testing.assert_allclose(
-            hs[5:][pos_small], scale * expected_h1[pos_small], rtol=1e-12, atol=0.0, err_msg=case_id
-        )
+        np.testing.assert_allclose(gp1, 0.0, rtol=0.0, atol=1e-12, err_msg=case_id)
     else:
-        assert np.max(np.abs(g1[5:][pos_small])) > 1e-3, case_id
-        np.testing.assert_allclose(
-            -gs[5:][pos_small] / hs[5:][pos_small],
-            -g1[5:][pos_small] / h1[5:][pos_small],
-            rtol=1e-12,
-            atol=0.0,
-            err_msg=case_id,
-        )
+        assert np.max(np.abs(gp1[pos_small])) > 1e-3, case_id
 
     if zero_idx is not None:
         assert g1[zero_idx] == 0.0 and h1[zero_idx] == 0.0
@@ -1138,3 +1134,395 @@ def test_cv_projects_constraints_for_fold_local_interactions(expanding_panel, mo
     assert directions == [early] * (2 if k == 2 else 4) + [full] * (3 if k == 2 else 7)
     with pytest.raises(ValueError, match="unknown features"):
         run(**options, monotone_constraints={"alpha_x_typo": 1})
+
+
+@pytest.mark.parametrize("objective", ["topk_sharpe", "sharpe_surrogate"])
+@pytest.mark.parametrize("n_stocks", [2, 4])
+def test_nere3886_small_cross_section_sharpe_trains_and_eval_rejects_constants(
+    objective: str, n_stocks: int, caplog, tmp_path
+) -> None:
+    """NERE-3886 #1/H1 (I4/I5, D1=B): g_size>=2 trains multi-tree Sharpe; constant preds eval 0.0; degenerate warns+tags."""
+    import logging
+    from factor_synthesis.qlib_adapter.data_converter import FactorPilotDataset
+
+    rng = np.random.default_rng(3886)
+    dates = pd.bdate_range("2025-01-02", periods=20)
+    keys = pd.MultiIndex.from_product(
+        [dates, [f"S{i:02d}" for i in range(n_stocks)]],
+        names=["datetime", "instrument"],
+    )
+    signal = np.tile(np.linspace(-1.0, 1.0, n_stocks), len(dates))
+    features = pd.DataFrame(
+        {"alpha": signal + rng.normal(0.0, 0.05, len(keys)), "noise": rng.normal(size=len(keys))},
+        index=keys,
+    )
+    returns = pd.DataFrame(
+        {"y": 0.02 * signal + np.repeat(rng.normal(0.002, 0.005, len(dates)), n_stocks)},
+        index=keys,
+    )
+
+    # Constant initial preds still produce non-zero gradients for g_size >= 2, and zero grad for g_size < 2.
+    obj_fn = QlibCustomObjectives.get_lgb_objective(objective)
+    ds_small = lgb.Dataset(
+        features.iloc[: n_stocks * 2].values,
+        label=returns["y"].iloc[: n_stocks * 2].values,
+        group=[n_stocks, n_stocks],
+        params={"verbose": -1, "min_data_in_bin": 1},
+    ).construct()
+    g0, h0 = obj_fn(np.zeros(n_stocks * 2), ds_small)
+    assert np.max(np.abs(g0)) > 1e-4 and (h0 > 0).all()
+
+    g_singleton, h_singleton = QlibCustomObjectives._cross_sectional_sharpe_loss(
+        np.array([0.0]), np.array([0.05]), np.array([1]), np.array([3.5])
+    )
+    np.testing.assert_array_equal(g_singleton, [0.0])
+    np.testing.assert_array_equal(h_singleton, [3.5])
+
+    # sharpe_eval_metric returns 0.0 for constant or all-zero predictions in both grouped and global modes.
+    eval_fn = QlibCustomObjectives.get_lgb_eval_metric("sharpe", frequency="1d")
+    ds_pos_grouped = lgb.Dataset(
+        np.ones((n_stocks * 3, 2)),
+        label=np.tile(np.linspace(0.01, 0.05, n_stocks), 3) + np.repeat([0.0, 0.02, 0.04], n_stocks),
+        group=[n_stocks] * 3,
+    )
+    assert eval_fn(np.zeros(n_stocks * 3), ds_pos_grouped) == ("sharpe", 0.0, True)
+    assert eval_fn(np.full(n_stocks * 3, 0.7), ds_pos_grouped) == ("sharpe", 0.0, True)
+    ds_pos_global = lgb.Dataset(
+        np.ones((n_stocks, 2)),
+        label=np.linspace(0.01, 0.05, n_stocks),
+        params={"verbose": -1, "min_data_in_bin": 1},
+    ).construct()
+    assert eval_fn(np.zeros(n_stocks), ds_pos_global) == ("sharpe", 0.0, True)
+    assert eval_fn(np.full(n_stocks, -1.2), ds_pos_global) == ("sharpe", 0.0, True)
+
+    dataset = FactorPilotDataset(
+        features, returns,
+        {"train": (dates[0], dates[11]), "valid": (dates[13], dates[16]), "test": (dates[17], dates[19])},
+    )
+    dataset.raw_returns = returns["y"]
+    cfg = {
+        "frequency": "1d",
+        "_label_exit_dates": dict(zip(dates[:-1], dates[1:])),
+        "lgb_custom_objective": objective,
+        "lgb_learning_rate": 0.1,
+        "lgb_n_estimators": 6,
+        "lgb_min_child_samples": 2,
+        "lgb_n_jobs": 1,
+        "lgb_bagging_freq": 0,
+        "lgb_feature_fraction": 1.0,
+        "lgb_random_state": 42,
+    }
+    wrapper = QlibLGBWrapper(cfg)
+    info = wrapper.fit(dataset)
+    assert wrapper.model.num_trees() > 1
+    assert any(t["num_leaves"] > 1 for t in wrapper.model.dump_model()["tree_info"])
+    assert sum(info["feature_importance"].values()) > 0
+    assert info["degenerate_model"] is False
+    preds = wrapper.predict(dataset)
+    assert np.isfinite(preds).all() and np.ptp(preds.to_numpy()) > 0.0
+
+    # D1=B: forced degenerate single-leaf model logs WARNING, marks degenerate_model=True, reports num_trees(), does not raise.
+    if n_stocks == 4 and objective == "topk_sharpe":
+        zero_returns = pd.DataFrame({"y": np.zeros(len(keys))}, index=keys)
+        degen_dataset = FactorPilotDataset(
+            features, zero_returns,
+            {"train": (dates[0], dates[11]), "valid": (dates[13], dates[16]), "test": (dates[17], dates[19])},
+        )
+        degen_dataset.raw_returns = zero_returns["y"]
+        degen_cfg = dict(cfg, lgb_n_estimators=50, lgb_early_stopping_rounds=2)
+        degen_logger = logging.getLogger("test_nere3886_degenerate")
+        with caplog.at_level(logging.WARNING, logger="test_nere3886_degenerate"):
+            degen_wrapper = QlibLGBWrapper(degen_cfg, logger=degen_logger)
+            degen_info = degen_wrapper.fit(degen_dataset)
+        assert degen_info["degenerate_model"] is True
+        assert degen_info["best_iteration"] == degen_wrapper.model.num_trees()
+        assert degen_info["best_iteration"] < 50
+        assert any("Degenerate LightGBM model" in rec.message for rec in caplog.records)
+        out_path = tmp_path / "degen.txt"
+        degen_wrapper.save_model(str(out_path))
+        assert out_path.is_file()
+        assert np.isfinite(degen_wrapper.predict(degen_dataset)).all()
+
+
+@pytest.mark.parametrize("objective", ["topk_sharpe", "sharpe_surrogate"])
+def test_sharpe_groups_after_universe_reentry(objective):
+    dates = pd.bdate_range("2025-01-02", periods=3)
+    members = ["A", "B", "C", "D"]
+    keys = [(day, stock) for day, pool in zip(dates, [members, ["B"], members])
+            for stock in pool]
+    groups = pd.Series([day for day, _ in keys]).value_counts(sort=False).to_numpy()
+    labels = [.04, .02, -.01, -.03, 10000., -.05, .05, .02, -.02]
+    pred = np.zeros(len(keys))
+    dataset = lgb.Dataset(np.arange(len(keys), dtype=float)[:, None], label=labels,
+                          group=groups, params={"num_threads": 1, "min_data_in_bin": 1,
+                                                "verbosity": -1}).construct()
+    grad, hess = QlibCustomObjectives.get_lgb_objective(objective)(pred, dataset)
+    assert grad[4] == 0.0
+    for group in (slice(0, 4), slice(5, 9)):
+        expected = QlibCustomObjectives._global_sharpe_loss(
+            pred[group], dataset.get_label()[group], None)
+        np.testing.assert_allclose(grad[group], expected[0])
+        np.testing.assert_allclose(hess[group], expected[1])
+        assert np.max(np.abs(grad[group])) > 0.0
+
+
+@pytest.mark.parametrize("objective", ["topk_sharpe", "sharpe_surrogate"])
+def test_nere3886_sharpe_early_stopping_uses_aligned_raw_returns_and_prefix_i1(
+    monkeypatch, objective: str
+) -> None:
+    """NERE-3886 #4 (I1/I5): Sharpe early stopping evaluates dvalid against raw_returns, not demeaned/ranked targets."""
+    from factor_synthesis.qlib_adapter.data_converter import FactorPilotDataset
+    from factor_synthesis.qlib_adapter.processors import TargetCSProcessor
+
+    dates = pd.bdate_range("2025-02-03", periods=25)
+    keys = pd.MultiIndex.from_product(
+        [dates, [f"S{i:02d}" for i in range(6)]], names=["datetime", "instrument"])
+    rng = np.random.default_rng(13)
+    x = pd.DataFrame(rng.normal(size=(len(keys), 6)), index=keys)
+    market = np.repeat(rng.normal(.005, .03, len(dates)), 6)
+    raw = .02 * x[0] - .01 * x[1] + market + rng.normal(0., .02, len(keys))
+    target = TargetCSProcessor(cs_demean=True, cs_rank=True)(raw.to_frame("label"))
+    segments = {"train": (dates[0], dates[14]), "valid": (dates[16], dates[21]),
+                "test": (dates[22], dates[24])}
+    cfg = dict(frequency="1d", _label_exit_dates=dict(zip(dates[:-1], dates[1:])),
+               lgb_custom_objective=objective, lgb_learning_rate=.15,
+               lgb_n_estimators=12, lgb_early_stopping_rounds=3,
+               lgb_min_child_samples=2, lgb_n_jobs=1, lgb_bagging_freq=2,
+               lgb_feature_fraction=.7, lgb_bagging_fraction=.8, random_state=7)
+    real_train = lgb.train
+
+    def fit(features, labels, returns):
+        dataset = FactorPilotDataset(features, labels, segments)
+        dataset.raw_returns = returns
+        expected = returns if returns is not None else labels.iloc[:, 0]
+        valid_idx = dataset.prepare("valid", col_set="feature").index
+        history = {}
+
+        def observe_train(params, train_set, valid_sets, callbacks, **kwargs):
+            np.testing.assert_allclose(
+                valid_sets[0].get_label(), expected.reindex(valid_idx).to_numpy(), rtol=1e-6, atol=1e-6
+            )
+            # Record before early stopping discards the rounds after the best tree.
+            return real_train(
+                params, train_set, valid_sets=valid_sets,
+                callbacks=[*callbacks, lgb.record_evaluation(history)], **kwargs
+            )
+
+        monkeypatch.setattr(lgb, "train", observe_train)
+        wrapper = QlibLGBWrapper(cfg)
+        best = wrapper.fit(dataset)["best_iteration"]
+        scores = history["valid"]["sharpe"]
+        assert len(scores) == best + cfg["lgb_early_stopping_rounds"]
+        assert best == int(np.argmax(scores)) + 1
+        return best, scores, wrapper.predict(dataset, segment="valid")
+
+    future = keys.get_level_values("datetime") > dates[21]
+    best, scores, predictions = fit(x[~future], target[~future], raw[~future])
+    x.loc[future], target.loc[future], raw.loc[future] = 1e4, -1e5, 1e6
+    perturbed_best, perturbed_scores, perturbed_predictions = fit(x, target, raw)
+    assert (perturbed_best, perturbed_scores) == (best, scores)
+    pd.testing.assert_series_equal(predictions, perturbed_predictions, check_exact=True)
+
+    transformed_best, _, _ = fit(x, target, None)
+    assert [best, transformed_best] == [3, 4]
+
+
+@pytest.mark.parametrize("metric", ["mse", "rmse"])
+def test_nere3886_lgb_mse_rmse_search_honors_bottom_truncation(metric: str) -> None:
+    """NERE-3886 #5 (I1/I5): LightGBM mse/rmse param search delegates to CVMetricEvaluator and honors truncation."""
+    from factor_synthesis.qlib_adapter.cv_metrics import CVMetricEvaluator
+    from factor_synthesis.qlib_adapter.data_converter import FactorPilotDataset
+
+    dates = pd.bdate_range("2025-03-03", periods=14)
+    stocks = [f"S{i:02d}" for i in range(10)]
+    keys = pd.MultiIndex.from_product([dates, stocks], names=["datetime", "instrument"])
+    signal = np.tile(np.arange(10, dtype=float), len(dates))
+    features = pd.DataFrame({"alpha": signal, "aux": (signal % 3).astype(float)}, index=keys)
+    # Inject massive noise strictly into the bottom half of signals (0..4) while top half (5..9) is clean.
+    y_vals = signal * 0.1
+    y_vals = np.where(signal < 5.0, y_vals + np.where((np.arange(len(keys)) % 2) == 0, 50.0, -50.0), y_vals)
+    labels = pd.DataFrame({"y": y_vals}, index=keys)
+    dataset = FactorPilotDataset(
+        features, labels,
+        {"train": (dates[0], dates[7]), "valid": (dates[9], dates[11]), "test": (dates[12], dates[13])},
+    )
+    base_cfg = {
+        "_label_exit_dates": dict(zip(dates[:-1], dates[1:])),
+        "lgb_enable_param_search": True,
+        "lgb_param_search_metric": metric,
+        "lgb_lr_grid": [0.2],
+        "lgb_max_depth_grid": [3],
+        "lgb_num_leaves_grid": [7],
+        "lgb_min_child_samples_grid": [2],
+        "lgb_search_n_candidates": 1,
+        "lgb_n_estimators": 8,
+        "lgb_early_stopping_rounds": 3,
+        "lgb_n_jobs": 1,
+        "lgb_feature_fraction": 1.0,
+        "lgb_bagging_freq": 0,
+        "lgb_random_state": 42,
+    }
+    w0 = QlibLGBWrapper(dict(base_cfg, eval_truncate_bottom_pct=0.0))
+    info0 = w0.fit(dataset)
+    w5 = QlibLGBWrapper(dict(base_cfg, eval_truncate_bottom_pct=0.5))
+    info5 = w5.fit(dataset)
+
+    s0 = info0["param_search_info"]["best_val_score"]
+    s5 = info5["param_search_info"]["best_val_score"]
+    assert s5 > s0  # Removing noisy bottom half substantially improves (less negative) mse/rmse.
+
+    X_val = dataset.prepare("valid", col_set="feature")
+    y_val = dataset.prepare("valid", col_set="label").iloc[:, 0].to_numpy(dtype=float)
+    eval5 = CVMetricEvaluator(metric, dict(base_cfg, eval_truncate_bottom_pct=0.5))
+    expected_s5 = eval5.evaluate(
+        w5.model.predict(X_val.values),
+        y_val,
+        X_val.index.get_level_values("datetime"),
+        X_val.index.get_level_values("instrument"),
+    )
+    assert s5 == pytest.approx(expected_s5, abs=1e-12)
+
+
+@pytest.mark.parametrize("metric", ["mse", "rmse", "ic", "top_k", "topk_return", "deflated_sharpe", "net_topk_dsr"])
+@pytest.mark.parametrize(
+    "freq_cfg",
+    [
+        {"frequency": "5m"},
+        {"frequency": "1w"},
+        {"frequency": "1d", "label_definition": {"mode": "next_rebalance_close"}},
+    ],
+)
+def test_nere3886_non_annualized_metrics_accept_multifreq_and_scheduled_labels(
+    search_panel, metric: str, freq_cfg: dict
+) -> None:
+    """NERE-3886 #6/H2 (I2): non-annualized metrics never trigger label_annualization; annualized metrics still enforce it."""
+    dataset, config = search_panel
+    cfg = dict(config)
+    cfg.pop("frequency", None)
+    cfg.update(
+        lgb_param_search_metric=metric,
+        lgb_min_child_samples_grid=[2],
+        lgb_search_n_candidates=1,
+        **freq_cfg,
+    )
+    info = QlibLGBWrapper(cfg).fit(dataset)
+    search = info["param_search_info"]
+    assert search["metric"] == metric and np.isfinite(search["best_final_score"])
+    assert "effective_periods_per_year" not in search
+
+    if metric == "mse":
+        for ann_metric in ("sharpe", "topk_sharpe", "gt_score"):
+            with pytest.raises(ValueError):
+                QlibLGBWrapper(dict(cfg, lgb_param_search_metric=ann_metric)).fit(dataset)
+
+
+def test_nere3886_random_state_propagation_bagging_freq_and_bundle_emitter(
+    search_panel, monkeypatch, tmp_path, request
+) -> None:
+    """NERE-3886 #27/H6 (I5): random_state works on Qlib/Native/Sharpe, bagging_freq unified, conflicts fail, bundle records seed."""
+    from types import SimpleNamespace
+    from factor_synthesis.orchestration.bundle_emitter import record_bundle_synthesis
+    from factor_synthesis.qlib_adapter.qlib_lgb_model import _resolve_lgb_random_state
+
+    dataset, base_config = search_panel
+    # Unit-check seed resolution and conflict detection.
+    assert _resolve_lgb_random_state({}) == 42
+    assert _resolve_lgb_random_state({"random_state": 999}) == 999
+    assert _resolve_lgb_random_state({"lgb_random_state": 7}) == 7
+    assert _resolve_lgb_random_state({"lgb_random_state": 7, "random_state": 7}) == 7
+    assert _resolve_lgb_random_state({"lgb_random_state": None, "random_state": 13}) == 13
+    with pytest.raises(ValueError, match="Conflicting"):
+        _resolve_lgb_random_state({"lgb_random_state": 1, "random_state": 999})
+    with pytest.raises(ValueError, match="Conflicting"):
+        QlibLGBWrapper({"lgb_random_state": 1, "random_state": 999})
+
+    # Verify Qlib and Native map bagging_freq identically (default 5, explicit 0 preserved).
+    w_default = QlibLGBWrapper({"random_state": 123})
+    assert w_default._map_config_to_qlib_params()["bagging_freq"] == 5
+    assert w_default._map_config_to_native_params()["bagging_freq"] == 5
+    assert w_default._map_config_to_qlib_params()["random_state"] == 123
+    assert w_default._map_config_to_native_params()["random_state"] == 123
+    w_zero = QlibLGBWrapper({"lgb_bagging_freq": 0, "random_state": 123})
+    assert w_zero._map_config_to_qlib_params()["bagging_freq"] == 0
+    assert w_zero._map_config_to_native_params()["bagging_freq"] == 0
+
+    # End-to-end seed differentiation & determinism across Native, Sharpe, and Qlib paths.
+    rng = np.random.default_rng(2727)
+    dates = pd.bdate_range("2025-04-01", periods=25)
+    stocks = [f"S{i:02d}" for i in range(12)]
+    keys = pd.MultiIndex.from_product([dates, stocks], names=["datetime", "instrument"])
+    X = pd.DataFrame(rng.normal(size=(len(keys), 6)), index=keys, columns=[f"f{i}" for i in range(6)])
+    y = pd.DataFrame({"y": 0.03 * X["f0"] - 0.02 * X["f1"] + 0.05 * rng.normal(size=len(keys))}, index=keys)
+    from factor_synthesis.qlib_adapter.data_converter import FactorPilotDataset
+
+    seed_ds = FactorPilotDataset(
+        X, y, {"train": (dates[0], dates[14]), "valid": (dates[16], dates[19]), "test": (dates[20], dates[24])}
+    )
+    seed_ds.raw_returns = y["y"]
+    common = {
+        "frequency": "1d",
+        "_label_exit_dates": dict(zip(dates[:-1], dates[1:])),
+        "lgb_enable_param_search": False,
+        "lgb_learning_rate": 0.1,
+        "lgb_n_estimators": 20,
+        "lgb_min_child_samples": 3,
+        "lgb_feature_fraction": 0.6,
+        "lgb_bagging_fraction": 0.7,
+        "lgb_n_jobs": 1,
+    }
+    paths = [
+        ("native", {"objective": "regression_l1"}),
+        ("sharpe", {"lgb_custom_objective": "sharpe_surrogate"}),
+    ]
+    try:
+        from qlib.workflow import R
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+        monkeypatch.setenv("QUANT_EXECUTION_DIR", str(tmp_path / "tracking"))
+        request.addfinalizer(lambda: R.end_exp())
+        paths.append(("qlib", {"objective": "regression"}))
+    except ImportError:
+        pass
+
+    for path_name, extra in paths:
+        w_a1 = QlibLGBWrapper({**common, **extra, "random_state": 1})
+        w_a2 = QlibLGBWrapper({**common, **extra, "random_state": 1})
+        w_b = QlibLGBWrapper({**common, **extra, "random_state": 999})
+        w_a1.fit(seed_ds)
+        w_a2.fit(seed_ds)
+        w_b.fit(seed_ds)
+        if path_name == "qlib":
+            assert w_a1.qlib_model is not None and w_b.qlib_model is not None
+        files = [tmp_path / f"{path_name}_{i}.txt" for i in range(3)]
+        for wrapper, model_file in zip((w_a1, w_a2, w_b), files):
+            wrapper.save_model(str(model_file))
+        first, repeat, other = [model_file.read_bytes() for model_file in files]
+        assert first == repeat
+        assert first != other
+        p_a1 = w_a1.predict(seed_ds)
+        p_a2 = w_a2.predict(seed_ds)
+        p_b = w_b.predict(seed_ds)
+        pd.testing.assert_series_equal(p_a1, p_a2, check_exact=True)
+        assert not np.allclose(p_a1.to_numpy(), p_b.to_numpy()), f"{path_name} ignored random_state"
+
+    # bundle_emitter records resolved seed from random_state and rejects conflicts.
+    synth = SimpleNamespace(config={})
+    record_bundle_synthesis(
+        synth,
+        synthesis_name="lgb_seed_test",
+        method="lightgbm",
+        synthesis_config={"random_state": 999},
+        training_factor_names=["f0"],
+        factor_df=pd.DataFrame(),
+        model_artifact_files=[],
+    )
+    assert synth._last_bundle_synthesis["random_seed"] == 999
+    with pytest.raises(ValueError, match="Conflicting"):
+        record_bundle_synthesis(
+            synth,
+            synthesis_name="lgb_seed_conflict",
+            method="lightgbm",
+            synthesis_config={"random_state": 999, "lgb_random_state": 1},
+            training_factor_names=["f0"],
+            factor_df=pd.DataFrame(),
+            model_artifact_files=[],
+        )

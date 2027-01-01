@@ -185,7 +185,7 @@ class CVMetricEvaluator:
       are irrelevant to portfolio returns.
     """
     
-    SUPPORTED_METRICS = RETURN_METRICS | {"ic", "r2", "mse"}
+    SUPPORTED_METRICS = RETURN_METRICS | {"ic", "r2", "mse", "rmse"}
     
     def __init__(
         self,
@@ -225,15 +225,20 @@ class CVMetricEvaluator:
         self.top_k, self.weight_mode = resolve_cv_options(config)
         self.top_pct = config.get("cv_top_pct", 0.2)
         self.target_period = config.get("target_period", 1)
-        if metric in ANNUALIZED_METRICS or "periods_per_year" in config:
+        if metric in ANNUALIZED_METRICS:
             self.annualization_factor = np.sqrt(label_annualization(config)["effective_periods_per_year"])
         
         # Long-only truncation: discard bottom N% of predictions per date
         # before computing any metric. Aligns evaluation with A-share long-only
         # portfolio construction where bottom stocks are not actionable.
-        self.truncate_bottom_pct = float(
-            config.get("eval_truncate_bottom_pct", 0.0)
-        )
+        raw_truncate = config.get("eval_truncate_bottom_pct", 0.0)
+        if raw_truncate is None:
+            raw_truncate = 0.0
+        if isinstance(raw_truncate, bool) or not isinstance(raw_truncate, Real) or not np.isfinite(raw_truncate):
+            raise ValueError(
+                f"eval_truncate_bottom_pct must be in [0, 1), got {raw_truncate!r}"
+            )
+        self.truncate_bottom_pct = float(raw_truncate)
         if not 0.0 <= self.truncate_bottom_pct < 1.0:
             raise ValueError(
                 f"eval_truncate_bottom_pct must be in [0, 1), "
@@ -344,9 +349,10 @@ class CVMetricEvaluator:
             return self._compute_net_topk_dsr(df)
         elif self.metric == "gt_score":
             return self._compute_gt_score(df)
-        elif self.metric == "mse":
+        elif self.metric in ("mse", "rmse"):
             residual = df["y_pred"].to_numpy(dtype=float) - df["y_true"].to_numpy(dtype=float)
-            return -float(np.mean(residual ** 2))
+            mse = float(np.mean(residual ** 2))
+            return -float(np.sqrt(mse)) if self.metric == "rmse" else -mse
         elif self.metric == "r2":
             return regression_r2(df["y_true"].to_numpy(dtype=float), df["y_pred"].to_numpy(dtype=float))
         else:
@@ -646,15 +652,52 @@ class CVMetricEvaluator:
         return float(gt_score)
 
 
-def regression_r2(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+def regression_r2(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    sample_weight: Optional[np.ndarray] = None,
+) -> float:
     """Skip singleton folds. Constant targets score one only for a perfect fit."""
+    y_true = np.asarray(y_true, dtype=float)
+    y_pred = np.asarray(y_pred, dtype=float)
+    if y_true.ndim != 1 or y_pred.ndim != 1 or len(y_true) != len(y_pred):
+        raise ValueError("y_true and y_pred must be one-dimensional arrays of equal length")
     if len(y_true) < 2 or not np.isfinite(y_pred).all() or not np.isfinite(y_true).all():
         return float("nan")
-    if np.all(y_true == y_true[0]):
-        return float(np.array_equal(y_true, y_pred))
 
-    # Scale before squaring so very small, varying targets retain their variance.
-    scale = np.max(np.abs(y_true))
-    truth = y_true / scale
-    residual = truth - y_pred / scale
-    return float(1 - np.sum(residual ** 2) / np.sum((truth - truth.mean()) ** 2))
+    if sample_weight is None:
+        if np.all(y_true == y_true[0]):
+            return float(np.array_equal(y_true, y_pred))
+        # Scale before squaring so very small, varying targets retain their variance.
+        scale = np.max(np.abs(y_true))
+        truth = y_true / scale
+        residual = truth - y_pred / scale
+        return float(1 - np.sum(residual ** 2) / np.sum((truth - truth.mean()) ** 2))
+
+    w = np.asarray(sample_weight)
+    if (
+        w.ndim != 1
+        or len(w) != len(y_true)
+        or w.dtype.kind not in "biuf"
+        or not np.isfinite(w).all()
+        or (w < 0).any()
+    ):
+        raise ValueError("sample_weight must be a finite nonnegative 1D array matching y_true")
+    w = w.astype(np.float64, copy=False)
+    pos = w > 0
+    if not pos.any():
+        return float("nan")
+    y_true_pos = y_true[pos]
+    y_pred_pos = y_pred[pos]
+    if np.all(y_true_pos == y_true_pos[0]):
+        return float(np.array_equal(y_true_pos, y_pred_pos))
+
+    scale = np.max(np.abs(y_true_pos))
+    truth = y_true_pos / scale
+    residual = truth - y_pred_pos / scale
+    w_norm = w[pos] / np.sum(w[pos])
+    mean = float(np.sum(w_norm * truth))
+    ss_tot = float(np.sum(w_norm * (truth - mean) ** 2))
+    if ss_tot == 0.0:
+        return float(np.sum(w_norm * residual ** 2) == 0.0)
+    return float(1.0 - np.sum(w_norm * residual ** 2) / ss_tot)

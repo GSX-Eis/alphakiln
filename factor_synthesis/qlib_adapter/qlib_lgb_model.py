@@ -6,9 +6,10 @@ Qlib LightGBM模型包装器
 支持自定义目标函数(IC Loss)和参数搜索(Top-K, Sharpe)。
 """
 
+from collections.abc import Mapping
 from itertools import product
 from numbers import Integral, Real
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import warnings
 import pandas as pd
 import numpy as np
@@ -100,8 +101,39 @@ RANKING_OBJECTIVES = {"lambdarank", "rank_xendcg"}
 SHARPE_OBJECTIVES = {"sharpe_surrogate", "topk_sharpe"}
 
 
+def _resolve_lgb_random_state(cfg: Mapping[str, Any], default: int = 42) -> int:
+    """Resolve LightGBM seed consistently: lgb_random_state -> random_state -> default."""
+    lgb_seed = cfg.get("lgb_random_state")
+    generic_seed = cfg.get("random_state")
+    for key, val in (("lgb_random_state", lgb_seed), ("random_state", generic_seed)):
+        if val is not None and (isinstance(val, bool) or not isinstance(val, Integral)):
+            raise ValueError(f"{key} must be an integer, got {val!r}")
+    if lgb_seed is not None and generic_seed is not None and int(lgb_seed) != int(generic_seed):
+        raise ValueError(
+            f"Conflicting LightGBM random seeds: lgb_random_state={int(lgb_seed)} "
+            f"!= random_state={int(generic_seed)}"
+        )
+    if lgb_seed is not None:
+        return int(lgb_seed)
+    if generic_seed is not None:
+        return int(generic_seed)
+    return int(default)
+
+
+def _resolve_lgb_bagging_freq(cfg: Mapping[str, Any], default: int = 5) -> int:
+    """Resolve LightGBM bagging_freq identically for Qlib and Native backends."""
+    val = cfg.get("lgb_bagging_freq")
+    if val is None:
+        return int(default)
+    if isinstance(val, bool) or not isinstance(val, Integral) or val < 0:
+        raise ValueError(f"lgb_bagging_freq must be a nonnegative integer, got {val!r}")
+    return int(val)
+
+
 def validate_search_config(config: dict) -> None:
     validate_synthesis_options(dict(config, method="lightgbm"))
+    _resolve_lgb_random_state(config)
+    _resolve_lgb_bagging_freq(config)
     enabled = config.get("lgb_enable_param_search", False)
     if not isinstance(enabled, bool):
         raise ValueError("lgb_enable_param_search must be boolean")
@@ -245,19 +277,15 @@ class QlibLGBWrapper:
             'lambda_l2': cfg.get('lgb_reg_lambda', 0.1),
             'colsample_bytree': cfg.get('lgb_feature_fraction', 0.8),
             'subsample': cfg.get('lgb_bagging_fraction', 0.8),
+            'bagging_freq': _resolve_lgb_bagging_freq(cfg),
             'num_boost_round': cfg.get('lgb_n_estimators', 200),
+            'random_state': _resolve_lgb_random_state(cfg),
             'num_threads': cfg.get('lgb_n_jobs', -1),
             'early_stopping_rounds': cfg.get('lgb_early_stopping_rounds', 50),
         }
         
-        # Preserve Qlib defaults when these keys are absent.
-        for source, target in (
-            ('lgb_bagging_freq', 'bagging_freq'),
-            ('lgb_min_child_samples', 'min_child_samples'),
-            ('lgb_random_state', 'random_state'),
-        ):
-            if source in cfg:
-                params[target] = cfg[source]
+        if 'lgb_min_child_samples' in cfg and cfg['lgb_min_child_samples'] is not None:
+            params['min_child_samples'] = cfg['lgb_min_child_samples']
 
         # 移除None值
         params = {k: v for k, v in params.items() if v is not None}
@@ -288,10 +316,10 @@ class QlibLGBWrapper:
             'reg_lambda': cfg.get('lgb_reg_lambda', 0.1),
             'feature_fraction': cfg.get('lgb_feature_fraction', 0.8),
             'bagging_fraction': cfg.get('lgb_bagging_fraction', 0.8),
-            'bagging_freq': cfg.get('lgb_bagging_freq', 5),
+            'bagging_freq': _resolve_lgb_bagging_freq(cfg),
             'min_child_samples': cfg.get('lgb_min_child_samples', 20),
             'n_estimators': cfg.get('lgb_n_estimators', 200),
-            'random_state': cfg.get('lgb_random_state', 42),
+            'random_state': _resolve_lgb_random_state(cfg),
             'n_jobs': cfg.get('lgb_n_jobs', -1),
             'verbose': -1,
         }
@@ -371,16 +399,12 @@ class QlibLGBWrapper:
 
         param_grid = self._generate_param_grid(n_samples, len(self.feature_names))
         metric = self.param_search_metric
-        evaluator = None if metric in ("mse", "rmse") else CVMetricEvaluator(
+        evaluator = CVMetricEvaluator(
             metric, self.config, self.logger, n_trials=len(param_grid)
         )
 
         def score(model, X, truth):
             pred = model.predict(X.values)
-            if evaluator is None:
-                # All search scores are maximized, including negative losses.
-                mse = np.mean(np.square(pred - truth))
-                return -float(np.sqrt(mse) if metric == "rmse" else mse)
             return evaluator.evaluate(
                 pred, truth, X.index.get_level_values("datetime"), X.index.get_level_values("instrument"),
             )
@@ -390,7 +414,7 @@ class QlibLGBWrapper:
             max_gap = 0.0 if metric in ("top_k", "topk_return") else 0.1
 
         annualization = {}
-        if metric in ANNUALIZED_METRICS or "periods_per_year" in self.config or "frequency" in self.config:
+        if metric in ANNUALIZED_METRICS:
             annualization = label_annualization(self.config)
         scores = [[] for _ in param_grid]
         n_folds = self.config.get("lgb_search_cv_folds", 1)
@@ -416,7 +440,12 @@ class QlibLGBWrapper:
                 directions = _monotone_constraints(constraints, trial.feature_names, [*declared, *self.feature_names])
                 fold_grid = [dict(p, monotone_constraints=directions) for p in param_grid]
             for params, history in zip(fold_grid, scores):
-                trial._fit_with_native(X_train, y_train, X_valid, y_valid, weights, params=params)
+                fit_kwargs = {"params": params}
+                if self.custom_objective_name in SHARPE_OBJECTIVES and returns is not None:
+                    fit_kwargs["raw_returns"] = returns
+                trial._fit_with_native(
+                    X_train, y_train, X_valid, y_valid, weights, **fit_kwargs
+                )
                 val = score(trial.model, X_valid, valid_truth)
                 train = score(trial.model, X_train, train_truth)
                 gap = train - val
@@ -548,6 +577,7 @@ class QlibLGBWrapper:
         from factor_synthesis.pipeline.sample_weighting import training_weights
 
         raw_ret = getattr(dataset, "raw_returns", None)
+        scoring = getattr(dataset, "scoring_returns", raw_ret)
         # Standalone regression datasets may supply untransformed returns as labels.
         weight_returns = raw_ret
         if raw_ret is None and not self._is_ranking and not any(self.config.get(key) for key in (
@@ -557,7 +587,6 @@ class QlibLGBWrapper:
         sample_weight = training_weights(X_train, weight_returns, self.config, self.logger)
 
         if self.enable_param_search:
-            scoring = getattr(dataset, "scoring_returns", raw_ret)
             if search_folds is not None:
                 folds = search_folds
             elif self.config.get("lgb_search_cv_folds") is not None:
@@ -569,8 +598,11 @@ class QlibLGBWrapper:
             else:
                 folds = [(X_train, y_train, X_valid, y_valid, weight_returns, scoring)]
             best_params, search_info = self._run_param_search(folds, len(X_train), sample_weight)
+            refit_kwargs = {"params": best_params}
+            if self.custom_objective_name in SHARPE_OBJECTIVES and scoring is not None:
+                refit_kwargs["raw_returns"] = scoring
             model_info = self._fit_with_native(
-                X_train, y_train, X_valid, y_valid, sample_weight, params=best_params
+                X_train, y_train, X_valid, y_valid, sample_weight, **refit_kwargs
             )
             model_info["param_search_info"] = search_info
             return model_info
@@ -584,7 +616,46 @@ class QlibLGBWrapper:
             keyed_weight = (None if sample_weight is None else
                             pd.Series(sample_weight, index=X_train.index))
             return self._fit_with_qlib(dataset, keyed_weight)
-        return self._fit_with_native(X_train, y_train, X_valid, y_valid, sample_weight)
+        native_kwargs = {}
+        if self.custom_objective_name in SHARPE_OBJECTIVES and scoring is not None:
+            native_kwargs["raw_returns"] = scoring
+        return self._fit_with_native(
+            X_train, y_train, X_valid, y_valid, sample_weight, **native_kwargs
+        )
+
+    def _annotate_degenerate_model(
+        self,
+        model_info: dict,
+        predictor,
+        booster,
+        X_valid: Optional[pd.DataFrame] = None,
+    ) -> None:
+        """Detect degenerate zero-split / single-leaf / constant models (D1=B: warn & tag, never raise)."""
+        feature_importance = model_info.get("feature_importance") or {}
+        total_importance = sum(float(v) for v in feature_importance.values())
+        is_degenerate = not feature_importance or total_importance <= 0.0
+        if not is_degenerate and booster is not None:
+            if hasattr(booster, "num_trees") and booster.num_trees() <= 0:
+                is_degenerate = True
+            elif hasattr(booster, "feature_importance"):
+                split_imp = booster.feature_importance(importance_type="split")
+                if len(split_imp) == 0 or float(np.sum(split_imp)) <= 0.0:
+                    is_degenerate = True
+        if not is_degenerate and predictor is not None and X_valid is not None and len(X_valid) >= 2:
+            if hasattr(predictor, "predict"):
+                preds = np.asarray(predictor.predict(X_valid.values), dtype=float).reshape(-1)
+                if len(preds) >= 2 and (not np.isfinite(preds).all() or np.all(preds == preds[0])):
+                    is_degenerate = True
+        model_info["degenerate_model"] = bool(is_degenerate)
+        if is_degenerate:
+            self.logger.warning(
+                "[QlibLGBWrapper] Degenerate LightGBM model detected "
+                "(objective=%s, best_iteration=%s, total_importance=%.4f); "
+                "continuing without raising (D1=B).",
+                model_info.get("objective"),
+                model_info.get("best_iteration"),
+                total_importance,
+            )
 
     def _fit_with_custom_objective(
         self,
@@ -595,6 +666,7 @@ class QlibLGBWrapper:
         sample_weight: Optional[np.ndarray] = None,
         *,
         params: Optional[dict] = None,
+        raw_returns: Optional[pd.Series] = None,
     ) -> dict:
         """使用自定义目标函数训练 (Pearson IC Loss / Sharpe Surrogate Loss)"""
         if not LIGHTGBM_AVAILABLE:
@@ -654,9 +726,19 @@ class QlibLGBWrapper:
                 group=groups,
                 weight=sample_weight
             )
+            if raw_returns is not None:
+                valid_labels = aligned_returns(raw_returns, X_valid.index)
+                valid_ok = np.isfinite(valid_labels)
+                if not valid_ok.all():
+                    if not valid_ok.any():
+                        raise ValueError("Sharpe early stopping requires finite raw_returns on validation")
+                    X_valid = X_valid.loc[valid_ok]
+                    valid_labels = valid_labels[valid_ok]
+            else:
+                valid_labels = y_valid.values
             dvalid = lgb.Dataset(
                 X_valid.values,
-                label=y_valid.values,
+                label=valid_labels,
                 group=X_valid.groupby(level='datetime').size().values,
             )
             
@@ -672,7 +754,7 @@ class QlibLGBWrapper:
                 self.feature_names,
                 self.model.feature_importance().astype(float)
             ))
-            best_iteration = self.model.best_iteration or params.get('n_estimators', 200)
+            best_iteration = self.model.best_iteration or self.model.num_trees()
             train_score = 0.0  # Not easily available for native API
             
         else:
@@ -695,7 +777,11 @@ class QlibLGBWrapper:
                 name: float(imp)
                 for name, imp in zip(self.feature_names, self.model.feature_importances_)
             }
-            best_iteration = getattr(self.model, 'best_iteration_', 0) or self.model.n_estimators
+            booster = getattr(self.model, 'booster_', None)
+            best_iteration = (
+                getattr(self.model, 'best_iteration_', 0)
+                or (booster.num_trees() if booster is not None else self.model.n_estimators)
+            )
             train_score = 0.0  # Custom objective, score not meaningful
         
         model_info = {
@@ -709,6 +795,8 @@ class QlibLGBWrapper:
             'feature_names': self.feature_names,
             'lgb_params': params,
         }
+        booster = getattr(self.model, 'booster_', self.model)
+        self._annotate_degenerate_model(model_info, self.model, booster, X_valid)
         
         self.logger.info(
             f"[QlibLGBWrapper] 自定义目标训练完成, best_iteration={best_iteration}"
@@ -719,7 +807,7 @@ class QlibLGBWrapper:
     def _fit_with_qlib(
         self,
         dataset: FactorPilotDataset,
-        sample_weight: Optional[pd.Series] = None
+        sample_weight: Optional[pd.Series] = None,
     ) -> dict:
         """使用Qlib LGBModel训练"""
         params = self._map_config_to_qlib_params()
@@ -766,18 +854,23 @@ class QlibLGBWrapper:
                 name: float(imp) 
                 for name, imp in zip(self.feature_names, importance)
             }
-            best_iteration = getattr(booster, 'best_iteration', 0) or 0
+            best_iteration = getattr(booster, 'best_iteration', 0) or booster.num_trees()
         
         model_info = {
             'method': 'lightgbm',
             'objective': self.config.get('objective', 'regression'),
             'feature_importance': feature_importance,
-            'best_iteration': best_iteration,
+            'best_iteration': int(best_iteration),
             'n_features': len(self.feature_names),
             'train_score': 0.0,
             'feature_names': self.feature_names,
             'lgb_params': params,
         }
+        X_valid = None
+        if booster is not None:
+            df_valid = dataset.prepare("valid", col_set="feature")
+            X_valid = df_valid if isinstance(df_valid, pd.DataFrame) else df_valid["feature"]
+        self._annotate_degenerate_model(model_info, booster, booster, X_valid)
         
         self.logger.info(
             f"[QlibLGBWrapper] Qlib训练完成, best_iteration={best_iteration}"
@@ -794,11 +887,13 @@ class QlibLGBWrapper:
         sample_weight: Optional[np.ndarray] = None,
         *,
         params: Optional[dict] = None,
+        raw_returns: Optional[pd.Series] = None,
     ) -> dict:
         """Fit one candidate or the final native estimator with identical semantics."""
         if self.custom_objective_name:
             return self._fit_with_custom_objective(
-                X_train, y_train, X_valid, y_valid, sample_weight, params=params
+                X_train, y_train, X_valid, y_valid, sample_weight,
+                params=params, raw_returns=raw_returns,
             )
         if not LIGHTGBM_AVAILABLE:
             raise ImportError("LightGBM未安装")
@@ -854,7 +949,11 @@ class QlibLGBWrapper:
             for name, imp in zip(self.feature_names, self.model.feature_importances_)
         }
         
-        best_iteration = getattr(self.model, 'best_iteration_', 0) or self.model.n_estimators
+        booster = getattr(self.model, 'booster_', None)
+        best_iteration = (
+            getattr(self.model, 'best_iteration_', 0)
+            or (booster.num_trees() if booster is not None else self.model.n_estimators)
+        )
         
         train_score = 0.0
         if not self._is_ranking:
@@ -864,12 +963,13 @@ class QlibLGBWrapper:
             'method': 'lightgbm',
             'objective': self.config.get('objective', 'regression'),
             'feature_importance': feature_importance,
-            'best_iteration': best_iteration,
+            'best_iteration': int(best_iteration),
             'n_features': len(self.feature_names),
             'train_score': train_score,
             'feature_names': self.feature_names,
             'lgb_params': params,
         }
+        self._annotate_degenerate_model(model_info, self.model, booster, X_valid)
         
         self.logger.info(
             f"[QlibLGBWrapper] 原生训练完成, best_iteration={best_iteration}, "
