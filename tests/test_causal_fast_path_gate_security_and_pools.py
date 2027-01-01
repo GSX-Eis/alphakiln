@@ -5117,3 +5117,305 @@ def test_probe_budget_counts_nested_index_payload(location):
         ctx.get_or_build_probe_frame("oversized", lambda: frame)
         assert (ctx.probe_entries, ctx.probe_bypasses, ctx.probe_evictions) == (1, 1, 0)
         assert ctx.get_or_build_probe_frame("healthy", lambda: None) is not None
+
+
+@pytest.mark.parametrize("kind,mode,years", [
+    ("tomorrow", "factor", 0.1), ("period", "factor", "full"),
+    ("mean", "factor", "full"), ("lag", "factor", "full"),
+    ("rank", "factor", "full"), ("manual", "factor", "full"), ("pit", "factor", "full"),
+    *(("count", mode, "full") for mode in ("factor", "raw", "both")),
+    *((kind, "factor", "full") for kind in (
+        "shift", "rolling", "mixed", "strict_mixed", "roll20", "ema60", "roll250", "neutral", "aligned",
+    )),
+])
+def test_daily_panel_pool_causality(kind, mode, years):
+    dates = SessionCalendar("XSHG", "2024-01-02", "2024-02-08").sessions()[:20]
+    stocks = [f"00000{i}.XSHE" for i in range(1, 5)]
+    a, b, c, d = stocks
+
+    def day(i):
+        return str(dates[i].date())
+
+    pools = {day(0): [a, b, d], day(5): [b, c], day(10): stocks}
+
+    class Daily(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def _get_raw_data_for_factor(self):
+            return self._fetch_raw_data(["close"], table_name="price_data")
+
+        def calculate_factor(self, data):
+            x = data.pivot(index="date", columns="code", values="close").sort_index()
+            if kind in ("period", "tomorrow"):
+                if dates[4] in x.index:
+                    future = (self.get_stock_pool_for_date(day(5)) if kind == "tomorrow"
+                              else self.stock_pools_by_period.get(day(5), []))
+                    x.loc[dates[4]] += int(c in future)
+                return x
+            if kind == "count":
+                return x + len(x.columns)
+            if kind == "rank":
+                return x.rank(axis=1, pct=True)
+            if kind in ("mean", "lag"):
+                return x.sub(x.mean(axis=1).shift(int(kind == "lag")), axis=0)
+            if kind.startswith("roll") and kind != "rolling":
+                return x / x.rolling(int(kind[4:]), min_periods=1).mean()
+            if kind == "pit":
+                return x / x.rolling(3, min_periods=1).mean()
+            if kind == "ema60":
+                return x.ewm(span=60).mean()
+            if kind == "manual":
+                by_date = {dt: self.get_stock_pool_for_date(str(dt.date())) for dt in x.index}
+                members = data.loc[[sym in by_date[dt] for dt, sym in zip(data.date, data.code)]].copy()
+            else:
+                members = self._filter_data_by_pools(data).copy()
+            if kind in ("neutral", "aligned"):
+                inside = members.pivot(index="date", columns="code", values="close").reindex_like(x)
+                if kind == "aligned":
+                    return inside.shift().where(inside.notna())
+                active = x.rolling(2, min_periods=1).mean().where(inside.notna())
+                return active.sub(active.mean(axis=1), axis=0)
+            prices = members.groupby("code")["close"]
+            members["old"] = (prices.transform(lambda s: s.rolling(2).mean())
+                              if kind == "rolling" else prices.shift())
+            old = members.pivot(index="date", columns="code", values="old")
+            if kind in ("mixed", "strict_mixed"):
+                return old + x.rolling(2, min_periods=1 if kind == "mixed" else 2).mean()
+            return old
+
+    with duckdb.connect(":memory:") as conn:
+        _seed_warmup_ashare_db(conn, dates, stocks)
+        for i, price in [(4, 10), (9, 20), (10, 22)]:
+            conn.execute("UPDATE price_data_daily SET close=? WHERE stock_code=? AND date=?", [price, a, dates[i]])
+        factor = Daily(conn, kind, day(0), day(-1), use_dynamic_pool=True, monthly_stock_pools=pools,
+                       dynamic_pool_mode=mode, pit_enabled=kind == "pit")
+        if kind == "mixed":
+            raw = factor._get_raw_data_for_factor()
+            assert factor.calculate_factor(raw).loc[dates[10], a] == 31
+            raw.loc[(raw.date == dates[9]) & (raw.code == a), "close"] = np.nan
+            assert factor.calculate_factor(raw).loc[dates[10], a] == 32
+        result = verify_factor_causality(factor, use_cache=False, causal_gate_window_years=years)
+        assert factor.stock_pools_by_period == pools
+        assert "_filter_data_by_pools" not in vars(factor)
+        if kind in ("roll20", "ema60", "roll250", "neutral", "aligned", "pit"):
+            assert result.causal_passed is True, result
+            assert "dynamic_pool_union_truncation" in result.checks_performed
+            if kind == "pit":
+                assert "future_factor_probe" in result.checks_performed
+                assert len(result.pit_sample_cutoffs) >= 2
+        else:
+            assert result.causal_passed is False, result
+            if kind in ("mean", "lag", "rank", "count"):
+                assert result.failure_reason == "out_of_pool_section_contamination"
+                assert "dynamic_pool_out_of_pool_isolation" in result.checks_performed
+            elif kind in ("period", "tomorrow"):
+                assert result.failure_reason == "lookahead_truncation_mismatch"
+            else:
+                assert "dynamic_pool_reentry" in result.checks_performed
+                assert result.failure_reason == "dynamic_pool_reentry_mismatch"
+                assert result.mismatched_samples[0]["date"].startswith(day(10))
+
+
+@pytest.mark.parametrize("tz", [None, "Asia/Shanghai"])
+@pytest.mark.parametrize("period", ["month", "quarter", "half"])
+def test_daily_panel_pool_boundaries(tz, period):
+    from types import SimpleNamespace
+    from backtest_and_analysis.evaluation.causal_gate import (
+        _find_panel_dynamic_pool_boundary_cutoffs, _panel_pool_mask,
+    )
+
+    dates = pd.DatetimeIndex(["2024-03-29", "2024-04-01", "2024-06-28", "2024-07-01"], tz=tz)
+    pools, expected, boundary = {
+        "month": ({"2024-03": ["A"], "2024-07": ["B"]}, [True, False, False, True], [0, 2]),
+        "quarter": ({"2024-01-01": ["A"], "2024-04-01": ["B"]}, [True, True, False, True], [0]),
+        "half": ({"2024-01-01": ["A"], "2024-07-01": ["B"]}, [True, False, True, True], [2]),
+    }[period]
+    factor = SimpleNamespace(use_dynamic_pool=True, stock_pools_by_period=pools)
+    frame = pd.DataFrame({"date": dates, "stock_code": ["A", "B", "A", "B"]})
+    assert _panel_pool_mask(factor, frame).tolist() == expected
+    assert _find_panel_dynamic_pool_boundary_cutoffs(factor, dates.tolist()) == dates[boundary].tolist()
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_panel_pool_mask_matches_daily_lookup(seed):
+    from backtest_and_analysis.evaluation.causal_gate import (
+        _find_panel_dynamic_pool_boundary_cutoffs, _panel_pool_mask,
+    )
+
+    rng = np.random.default_rng(seed)
+    days = pd.bdate_range("2024-01-02", periods=18)
+    stocks = list("ABCD")
+    pools = {str(day.date()): rng.choice(stocks, size=rng.integers(5), replace=False).tolist()
+             for day in days[::3]}
+    pools[str(days[0].date())] = ["A"]
+    factor = object.__new__(FactorBase)
+    factor.use_dynamic_pool = True
+    factor.stock_pools_by_period = pools
+    frame = pd.MultiIndex.from_product([days, stocks], names=["date", "code"]).to_frame(index=False)
+    frame = frame.sample(frac=0.8, random_state=seed)
+    daily = {day: set(factor.get_stock_pool_for_date(str(day.date()))) for day in days}
+    expected = [code in daily[day] for day, code in zip(frame.date, frame.code)]
+    assert _panel_pool_mask(factor, frame).tolist() == expected
+    assert _find_panel_dynamic_pool_boundary_cutoffs(factor, list(days)) == [
+        day for day, nxt in zip(days, days[1:]) if daily[day] != daily[nxt]
+    ]
+
+
+class ReviewDailyPoolFactor(FactorBase):
+    CAUSAL_VECTORIZED = True
+
+    def _get_raw_data_for_factor(self):
+        return self._fetch_raw_data(["close"], table_name="price_data")
+
+
+def _run_daily_pool_review(cls, mode="factor", years="full", missing=(), split=None):
+    dates = SessionCalendar("XSHG", "2024-01-02", "2024-02-08").sessions()[:20]
+    stocks = [f"00000{i}.XSHE" for i in range(1, 5)]
+    a, b, c, d = stocks
+    def day(i):
+        return str(dates[i].date())
+
+    pools = {day(0): [a, b, d], day(5): [b, c, d] if 10 in missing else [b, c], day(10): stocks}
+    with duckdb.connect(":memory:") as conn:
+        _seed_warmup_ashare_db(conn, dates, stocks, split_idx=split)
+        for i in missing:
+            conn.execute("DELETE FROM price_data_daily WHERE stock_code=? AND date=?", [a, dates[i]])
+        f = cls(conn, "panel_review", day(0), day(-1), use_dynamic_pool=True,
+                monthly_stock_pools=pools, dynamic_pool_mode=mode, pit_enabled=split is not None)
+        return verify_factor_causality(f, use_cache=False, causal_gate_window_years=years)
+
+
+@pytest.mark.parametrize("drop_empty,mode,missing", [
+    (True, "factor", ()), (False, "factor", (10,)), (True, "factor", (10,)),
+    (False, "raw", ()), (False, "both", ()),
+])
+def test_reentry_uses_calendar_slots(drop_empty, mode, missing):
+    class F(ReviewDailyPoolFactor):
+        def calculate_factor(self, data):
+            d = self._filter_data_by_pools(data) if mode == "factor" else data
+            if drop_empty:
+                d = d.dropna(subset=["close"])
+            d = d.assign(signal=d.groupby("code")["close"].shift(1))
+            return d.pivot(index="date", columns="code", values="signal")
+
+    result = _run_daily_pool_review(F, mode=mode, missing=missing)
+    assert result.causal_passed is False
+    assert result.failure_reason == "dynamic_pool_reentry_mismatch"
+    assert result.mismatched_samples[0]["date"].startswith("2024-01-17" if missing else "2024-01-16")
+
+
+@pytest.mark.parametrize("keep_tz", [False, True])
+def test_panel_pool_probes_accept_local_calendar_keys(keep_tz):
+    class F(ReviewDailyPoolFactor):
+        def _get_raw_data_for_factor(self):
+            raw = super()._get_raw_data_for_factor()
+            return raw.assign(date=raw["date"].dt.tz_localize("Asia/Shanghai"))
+
+        def calculate_factor(self, data):
+            assert str(data.date.dt.tz) == "Asia/Shanghai"
+            assert "session_id" not in data and "timestamp_utc" not in data
+            values = data.pivot(index="date", columns="code", values="close")
+            return values if keep_tz else values.tz_localize(None)
+
+    assert _run_daily_pool_review(F).causal_passed is True
+
+
+def test_i7_uses_the_same_prefix_universe_on_both_sides():
+    class F(ReviewDailyPoolFactor):
+        FACTOR_CONTRACT = {"price_scale_invariant": True, "required_fields": ("close",)}
+
+        def calculate_factor(self, data):
+            close = data.pivot(index="date", columns="code", values="close").sort_index()
+            return close / close.rolling(3, min_periods=1).mean()
+
+    result = _run_daily_pool_review(F, split=6)
+    assert (result.causal_passed, result.price_scale_invariant) == (True, True)
+
+
+def test_reentry_reference_preserves_past_pool_sizes():
+    class F(ReviewDailyPoolFactor):
+        def calculate_factor(self, data):
+            close = data.pivot(index="date", columns="code", values="close").sort_index()
+            sizes = pd.Series({d: len(self.get_stock_pool_for_date(str(d.date()))) for d in close.index})
+            return close.add(sizes.rolling(3, min_periods=1).mean(), axis=0)
+
+    assert _run_daily_pool_review(F).causal_passed is True
+
+
+@pytest.mark.parametrize("mode", ["factor", "raw", "both"])
+@pytest.mark.parametrize("years", [0.1, "full"])
+def test_tomorrow_pool_member_is_unavailable_in_prefix(mode, years):
+    class F(ReviewDailyPoolFactor):
+        def calculate_factor(self, data):
+            close = data.pivot(index="date", columns="code", values="close")
+            day = pd.Timestamp("2024-01-08")
+            if day in close.index:
+                close.loc[day] += int("000003.XSHE" in self.get_stock_pool_for_date("2024-01-09"))
+            return close
+
+    assert _run_daily_pool_review(F, mode, years).failure_reason == "lookahead_truncation_mismatch"
+
+
+@pytest.mark.parametrize("kind", ["rolling", "ema"])
+def test_calendar_aligned_pool_signal_survives_missing_rows(kind):
+    class F(ReviewDailyPoolFactor):
+        def calculate_factor(self, data):
+            x = data.pivot(index="date", columns="code", values="close").sort_index()
+            inside = self._filter_data_by_pools(data)
+            w = inside.pivot(index="date", columns="code", values="close").reindex_like(x)
+            v = w.ewm(span=5, ignore_na=False).mean() if kind == "ema" else w.rolling(5, min_periods=1).mean()
+            return v.where(w.notna())
+
+    assert _run_daily_pool_review(F, missing=(8, 9)).causal_passed is True
+
+
+def test_reentry_equal_prices_do_not_imply_a_stale_lag():
+    class F(ReviewDailyPoolFactor):
+        def _get_raw_data_for_factor(self):
+            return super()._get_raw_data_for_factor().assign(close=10.0)
+
+        def calculate_factor(self, data):
+            return data.pivot(index="date", columns="code", values="close").shift()
+
+    assert _run_daily_pool_review(F).causal_passed is True
+
+
+@pytest.mark.parametrize("missing", [(), (10,)])
+def test_reentry_rejects_manual_pool_rolling(missing):
+    class F(ReviewDailyPoolFactor):
+        def calculate_factor(self, data):
+            members = {
+                day: set(self.get_stock_pool_for_date(str(day.date())))
+                for day in data.date.drop_duplicates()
+            }
+            inside = data.loc[
+                [code in members[day] for day, code in zip(data.date, data.code)]
+            ].copy()
+            inside["factor"] = inside.groupby("code")["close"].transform(
+                lambda prices: prices.rolling(2).mean()
+            )
+            return inside.pivot(index="date", columns="code", values="factor")
+
+    result = _run_daily_pool_review(F, missing=missing)
+    assert result.causal_passed is False
+    assert result.failure_reason == "dynamic_pool_reentry_mismatch"
+    sample = result.mismatched_samples[0]
+    assert sample["date"].startswith("2024-01-17" if missing else "2024-01-16")
+    assert sample["reference_value"] is None
+
+
+@pytest.mark.parametrize("flat", [False, True])
+def test_manual_pool_rolling_preserves_calendar_gaps(flat):
+    class F(ReviewDailyPoolFactor):
+        def _get_raw_data_for_factor(self):
+            raw = super()._get_raw_data_for_factor()
+            return raw.assign(close=10.0) if flat else raw
+
+        def calculate_factor(self, data):
+            close = data.pivot(index="date", columns="code", values="close")
+            members = {day: self.get_stock_pool_for_date(str(day.date())) for day in close.index}
+            mask = pd.DataFrame([close.columns.isin(members[d]) for d in close.index],
+                                index=close.index, columns=close.columns)
+            return close.where(mask).rolling(2, min_periods=1).mean().where(mask)
+
+    assert _run_daily_pool_review(F).causal_passed is True
