@@ -5788,17 +5788,28 @@ def _panel_prefix_columns(factor: Any, panel: pd.DataFrame, tau: pd.Timestamp) -
     return panel.loc[:, panel.columns.isin(allowed)]
 
 
+def _panel_output_sessions(panel: pd.DataFrame, sessions: pd.Series) -> pd.DataFrame:
+    """Map native timestamps to exchange dates, leaving local daily labels intact."""
+    if panel.empty or panel.index.tz is None:
+        return panel
+    return panel.set_axis(pd.DatetimeIndex(sessions.reindex(panel.index).array), axis=0)
+
+
 def _check_panel_reentry(
-    factor: Any, frame: pd.DataFrame, panel: pd.DataFrame, *, state: dict[str, Any], checks: list[str], rtol: float, atol: float,
+    factor: Any, frame: pd.DataFrame, panel: pd.DataFrame, sessions: pd.Series, *,
+    state: dict[str, Any], checks: list[str], rtol: float, atol: float,
 ) -> None:
-    """Check reentry against explicit calendar slots without changing continuous signals."""
+    """Check the first available reentry against explicit calendar slots."""
     code = _panel_code_column(frame)
-    dates = pd.DatetimeIndex(frame["date"]).unique().sort_values()
+    dates = pd.DatetimeIndex(sessions.array)
     members = _panel_members(factor, dates)
-    # Each run of absent sessions is bounded by two actual membership observations.
+    observed = _observed_row_mask(frame, pit_factor_col=_gate_pit_factor_column(factor))
+    raw_keys = pd.MultiIndex.from_arrays([pd.to_datetime(frame["date"]), frame[code]])
+    available = raw_keys[observed.to_numpy()]
     last: dict[str, int] = {}
     gaps: list[tuple[pd.Timestamp, str]] = []
     targets: list[tuple[pd.Timestamp, str]] = []
+    exits: list[tuple[pd.Timestamp, str]] = []
     for i, pool in enumerate(members):
         prev = members[i - 1] if i else frozenset()
         if pool is prev:
@@ -5806,13 +5817,23 @@ def _check_panel_reentry(
         for stock in prev - pool:
             last[stock] = i
         for stock in sorted((pool - prev) & last.keys()):
-            gaps.extend((day, stock) for day in dates[last[stock]:i])
-            targets.append((dates[i], stock))
+            start = last[stock]
+            j = i
+            while j < len(dates) and stock in members[j] and (sessions.index[j], stock) not in available:
+                j += 1
+            if j == len(dates) or stock not in members[j]:
+                continue
+            gaps.extend((day, stock) for day in sessions.index[start:j])
+            targets.append((dates[j], stock))
+            exits.append((sessions.index[start - 1], stock))
     if not targets:
         return
     checks.append("dynamic_pool_reentry")
     gap_keys = pd.MultiIndex.from_tuples(gaps, names=["date", code])
     target = pd.Series(True, index=pd.MultiIndex.from_tuples(targets)).unstack(fill_value=False)
+
+    def evaluate(df: pd.DataFrame) -> pd.DataFrame:
+        return _panel_output_sessions(_eval_panel_wide_raw(factor, df), sessions)
 
     def compare(actual: pd.DataFrame, reference: pd.DataFrame) -> None:
         _record_compare(
@@ -5839,7 +5860,7 @@ def _check_panel_reentry(
 
     try:
         factor._filter_data_by_pools = calendar_filter
-        compare(panel, _eval_panel_wide_raw(factor, padded))
+        compare(panel, evaluate(padded))
     finally:
         if own_filter:
             factor._filter_data_by_pools = original_filter
@@ -5848,32 +5869,41 @@ def _check_panel_reentry(
     if state["reason"] is not None:
         return
 
-    # Factors can also select members directly. Hold gap prices fixed at NaN on
-    # both sides and vary only whether those empty slots survive selection.
-    gap_mask = pd.MultiIndex.from_frame(padded[["date", code]]).isin(gap_keys)
-    probe = bar_bridge.mask_bar_grid_out_of_pool(padded, ~gap_mask)
-    actual = _eval_panel_wide_raw(factor, probe)
-    original = factor.stock_pools_by_period
-    expanded = {k: list(v) for k, v in original.items()}
-    # Expand only the affected periods, keeping month expiration and effective
-    # dates intact. A missing month needs an explicit empty period first.
-    monthly = len(next(iter(original))) == 7
-    periods = pd.DatetimeIndex(sorted(original))
-    period_keys = periods.strftime("%Y-%m-%d")
-    additions: dict[str, set[str]] = {}
-    for day, stock in gaps:
-        if monthly:
-            key = day.strftime("%Y-%m")
-        else:
-            key = period_keys[periods.searchsorted(day.tz_localize(None), side="right") - 1]
-        additions.setdefault(key, set()).add(stock)
-    for key, stocks in additions.items():
-        expanded.setdefault(key, []).extend(sorted(stocks))
-    try:
-        factor.stock_pools_by_period = expanded
-        compare(actual, _eval_panel_wide_raw(factor, probe))
-    finally:
-        factor.stock_pools_by_period = original
+    # A manual selection or dropna can erase even the restored calendar slots.
+    # Confirm a stale one-step lag by changing the exit close, never membership.
+    # A coincidental equality on flat prices alone is not evidence of a splice.
+    if "close" not in frame:
+        return
+    positions = raw_keys.get_indexer(exits)
+    candidates = []
+    for key, pos in zip(targets, positions):
+        if pos < 0 or key[0] not in panel.index or key[1] not in panel.columns:
+            continue
+        close = frame["close"].iloc[pos]
+        value = panel.at[key]
+        if pd.notna(close) and pd.notna(value) and np.isfinite(close) and np.isclose(value, close, rtol=rtol, atol=atol):
+            candidates.append((key, pos))
+    if not candidates:
+        return
+    probe = frame.copy()
+    probe["close"] = probe["close"].astype(float)
+    col = probe.columns.get_loc("close")
+    for _, pos in candidates:
+        price = probe.iat[pos, col]
+        probe.iat[pos, col] = price + 0.37 * max(abs(price), 1.0)
+    changed = evaluate(probe).reindex_like(target)
+    # Compare confirmed copies to the one-session lag on the original pool
+    # calendar. The prior slot is absent for a gap, even after dropna.
+    close = padded.set_index(["date", code])["close"]
+    masked = close.mask(close.index.isin(gap_keys))
+    lag = masked.unstack().reindex(sessions.index).shift().set_axis(dates)
+    confirmed = pd.DataFrame(False, index=target.index, columns=target.columns)
+    for key, pos in candidates:
+        value = changed.at[key]
+        if pd.notna(value) and np.isclose(value, probe.iat[pos, col], rtol=rtol, atol=atol):
+            confirmed.at[key] = True
+    if confirmed.to_numpy().any():
+        compare(panel.reindex_like(target).where(confirmed), lag.reindex_like(target).where(confirmed))
 
 
 def _run_panel_pool_probes(
@@ -5882,25 +5912,29 @@ def _run_panel_pool_probes(
 ) -> None:
     # Adapt daily keys only at the probe boundary. Factor code sees its native schema.
     code = _panel_code_column(frame)
-    rename = {"date": "timestamp_utc", code: "instrument_id"}
-    grid = frame.rename(columns=rename)
-    times = pd.to_datetime(grid["timestamp_utc"])
+    native_dates = pd.to_datetime(frame["date"])
+    times = ctx["adj_dates"] if ctx["adj_full"] is not None else ctx["row_sessions"]
+    sessions = pd.Series(times.to_numpy(), index=native_dates)
+    sessions = sessions[~sessions.index.duplicated()].sort_index()
+    grid = frame.rename(columns={code: "instrument_id"})
     grid["session_id"] = times.dt.strftime("%Y-%m-%d")
     grid["timestamp_utc"] = times
+    panel = _panel_output_sessions(panel, sessions)
     full = _wide_panel_to_long(panel, key_name="timestamp_utc")
 
     def evaluate(sub: pd.DataFrame) -> pd.DataFrame:
-        native = sub.drop(columns="session_id").rename(columns={v: k for k, v in rename.items()})
-        return _wide_panel_to_long(_eval_panel_wide_raw(factor, native), key_name="timestamp_utc")
+        native = sub.rename(columns={"instrument_id": code})
+        out = _eval_panel_wide_raw(factor, native[frame.columns])
+        return _wide_panel_to_long(_panel_output_sessions(out, sessions), key_name="timestamp_utc")
 
     boundaries = ctx["pool_cutoffs"]
     _run_dynamic_pool_isolation_probe(
         factor, grid, times, boundaries, full,
         eval_masked_fn=evaluate, state=state, checks=checks, rtol=rtol, atol=atol,
-        panel_mask=_panel_pool_mask(factor, frame),
+        panel_mask=_panel_pool_mask(factor, pd.DataFrame({"date": times, code: frame[code]})),
     )
     if state["reason"] is None:
-        _check_panel_reentry(factor, frame, panel, state=state, checks=checks, rtol=rtol, atol=atol)
+        _check_panel_reentry(factor, frame, panel, sessions, state=state, checks=checks, rtol=rtol, atol=atol)
     if state["reason"] is None and factor.dynamic_pool_mode == "factor":
         checks.append("dynamic_pool_union_truncation")
         _run_dynamic_pool_union_truncation(
@@ -6728,7 +6762,7 @@ def _run_panel_i7_probe(
                 win_sub.attrs = pit_replay._clip_coverage_attrs(
                     dict(getattr(win_sub, "attrs", {}) or {}), win_sub, full_anchor,
                 )
-            out = _eval_panel_wide_raw(factor, win_sub)
+            out = _eval_panel_prefix(factor, win_sub, d)
         full_win_cache[d] = out
         return out
 
@@ -6743,6 +6777,8 @@ def _run_panel_i7_probe(
         ref_d_day = ref_panel.loc[ref_panel.index == d_ref] if not ref_panel.empty else ref_panel
         if out_d_day.empty and min_rows > 0 and len(raw.loc[row_sessions.le(_ts_like_series(d, row_sessions))]) < min_rows:
             return None
+        if _is_dynamic_pool_active(factor):
+            ref_d_day = _panel_prefix_columns(factor, ref_d_day, d)
         return out_d_day, ref_d_day
 
     def _panel_scaled_full(s_map: Mapping[Any, float]) -> pd.DataFrame | None:
