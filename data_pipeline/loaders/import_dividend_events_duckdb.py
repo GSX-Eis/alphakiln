@@ -26,6 +26,27 @@ from data_pipeline.loaders.schema_registry import (
 _COLUMNS = ", ".join(DIVIDEND_COLUMNS)
 _EVENT = "stock_code, report_date, a_ex_dividend_date"
 _CLOCK_FILTER = " OR ".join(f"{col} IS NOT NULL" for col in sorted(DIVIDEND_CLOCK_COLUMNS))
+_NORM_STOCK_CODE = (
+    "NULLIF(TRIM(TRY_CAST(stock_code AS VARCHAR), "
+    "' ' || chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || chr(12288)), '')"
+)
+_SNAPSHOT_ORDER_BY = """
+    GREATEST(
+        implementation_pub_date,
+        bonus_cancel_pub_date,
+        shareholders_plan_pub_date,
+        board_plan_pub_date
+    ) DESC NULLS LAST,
+    CASE
+        WHEN bonus_cancel_pub_date IS NOT NULL THEN 4
+        WHEN implementation_pub_date IS NOT NULL THEN 3
+        WHEN shareholders_plan_pub_date IS NOT NULL THEN 2
+        WHEN board_plan_pub_date IS NOT NULL THEN 1
+        ELSE 0
+    END DESC,
+    source_record_id DESC NULLS LAST,
+    version_key DESC
+"""
 _EVENT_IDENTITY_KEY = """
     sha256(to_json([stock_code, strftime(report_date, '%Y-%m-%d'),
                     strftime(a_ex_dividend_date, '%Y-%m-%d'),
@@ -62,18 +83,26 @@ def _ensure_tables(con: duckdb.DuckDBPyConnection) -> None:
         CREATE TABLE IF NOT EXISTS meta.dividend_plan_migration (
             legacy_history_gap BOOLEAN,
             progress_key BOOLEAN DEFAULT false,
-            event_type_key BOOLEAN DEFAULT false
+            event_type_key BOOLEAN DEFAULT false,
+            snapshot_clock_v2 BOOLEAN DEFAULT false
         )
     """)
     mig_cols = {row[0] for row in con.execute("DESCRIBE meta.dividend_plan_migration").fetchall()}
-    if "event_type_key" not in mig_cols:
-        con.execute("ALTER TABLE meta.dividend_plan_migration ADD COLUMN event_type_key BOOLEAN DEFAULT false")
-    if not con.execute("SELECT 1 FROM meta.dividend_plan_migration").fetchone():
-        con.execute("""
-            INSERT INTO meta.dividend_plan_migration (legacy_history_gap)
-            SELECT EXISTS (FROM dividend_events_history) OR EXISTS (FROM dividend_events)
-        """)
-    rekeyed = con.execute("SELECT coalesce(event_type_key, false) FROM meta.dividend_plan_migration").fetchone()[0]
+    mig_row = con.execute(
+        "SELECT legacy_history_gap, "
+        f"{'coalesce(event_type_key, false)' if 'event_type_key' in mig_cols else 'false'}, "
+        f"{'coalesce(snapshot_clock_v2, false)' if 'snapshot_clock_v2' in mig_cols else 'false'} "
+        "FROM meta.dividend_plan_migration"
+    ).fetchone()
+    if mig_row is None:
+        legacy_gap = bool(
+            con.execute(
+                "SELECT EXISTS (FROM dividend_events_history) OR EXISTS (FROM dividend_events)"
+            ).fetchone()[0]
+        )
+        rekeyed, snapshot_v2 = False, False
+    else:
+        legacy_gap, rekeyed, snapshot_v2 = bool(mig_row[0]), bool(mig_row[1]), bool(mig_row[2])
     if not rekeyed:
         con.execute(f"""
             CREATE OR REPLACE TEMP TABLE _div_rekey AS
@@ -85,19 +114,107 @@ def _ensure_tables(con: duckdb.DuckDBPyConnection) -> None:
                 UPDATE {table} AS t SET version_key = r.new_key
                 FROM _div_rekey r WHERE r.version_key = t.version_key
             """)
-        set_clause = "progress_key = true, event_type_key = true" if "progress_key" in mig_cols else "event_type_key = true"
-        con.execute(f"UPDATE meta.dividend_plan_migration SET {set_clause}")
     if not con.execute("SELECT 1 FROM dividend_events_history LIMIT 1").fetchone():
         con.execute(f"""
+            CREATE OR REPLACE TEMP TABLE _div_snap_norm AS
+            WITH normalized AS (
+                SELECT * REPLACE ({_NORM_STOCK_CODE} AS stock_code)
+                FROM dividend_events
+                WHERE {_NORM_STOCK_CODE} IS NOT NULL
+            )
+            SELECT {_COLUMNS}, {_VERSION_KEY} AS version_key
+            FROM normalized
+        """)
+        conflict = con.execute(f"""
+            SELECT version_key
+            FROM (SELECT DISTINCT version_key, {_COLUMNS} FROM _div_snap_norm)
+            GROUP BY version_key HAVING count(*) > 1 LIMIT 1
+        """).fetchone()
+        if conflict:
+            raise ValueError(f"Conflicting dividend payloads for version_key {conflict[0]}")
+        con.execute(f"""
             INSERT INTO dividend_events_history BY NAME
-            SELECT {_COLUMNS}, NULL::BIGINT AS source_record_id, {_VERSION_KEY} AS version_key
-            FROM dividend_events
+            SELECT DISTINCT {_COLUMNS}, NULL::BIGINT AS source_record_id, version_key
+            FROM _div_snap_norm
         """)
         con.execute("DELETE FROM meta.dividend_snapshot_backfill")
         con.execute("""
             INSERT INTO meta.dividend_snapshot_backfill
             SELECT version_key FROM dividend_events_history
         """)
+    if not snapshot_v2:
+        con.execute(f"""
+            CREATE OR REPLACE TEMP TABLE _div_hist_norm AS
+            WITH normalized AS (
+                SELECT * REPLACE ({_NORM_STOCK_CODE} AS stock_code),
+                       version_key AS old_version_key
+                FROM dividend_events_history
+                WHERE {_NORM_STOCK_CODE} IS NOT NULL
+            )
+            SELECT {_COLUMNS}, source_record_id, old_version_key, {_VERSION_KEY} AS new_version_key
+            FROM normalized
+        """)
+        conflict = con.execute(f"""
+            SELECT new_version_key
+            FROM (SELECT DISTINCT new_version_key, {_COLUMNS} FROM _div_hist_norm)
+            GROUP BY new_version_key HAVING count(*) > 1 LIMIT 1
+        """).fetchone()
+        if conflict:
+            raise ValueError(f"Conflicting dividend payloads for version_key {conflict[0]}")
+        needs_hist_rewrite = con.execute(f"""
+            SELECT EXISTS (
+                SELECT 1 FROM dividend_events_history
+                WHERE {_NORM_STOCK_CODE} IS NULL OR stock_code <> {_NORM_STOCK_CODE}
+            ) OR EXISTS (
+                SELECT 1 FROM _div_hist_norm WHERE old_version_key <> new_version_key
+            )
+        """).fetchone()[0]
+        if needs_hist_rewrite:
+            con.execute("""
+                CREATE OR REPLACE TEMP TABLE _div_backfill_norm AS
+                SELECT n.new_version_key AS version_key
+                FROM _div_hist_norm AS n
+                LEFT JOIN meta.dividend_snapshot_backfill AS b ON b.version_key = n.old_version_key
+                GROUP BY n.new_version_key
+                HAVING bool_or(b.version_key IS NOT NULL) AND max(n.source_record_id) IS NULL
+            """)
+            con.execute("DELETE FROM dividend_events_history")
+            con.execute(f"""
+                INSERT INTO dividend_events_history BY NAME
+                SELECT {_COLUMNS}, max(source_record_id) AS source_record_id, new_version_key AS version_key
+                FROM _div_hist_norm
+                GROUP BY {_COLUMNS}, new_version_key
+            """)
+            con.execute("DELETE FROM meta.dividend_snapshot_backfill")
+            con.execute("""
+                INSERT INTO meta.dividend_snapshot_backfill
+                SELECT version_key FROM _div_backfill_norm
+            """)
+        con.execute(
+            f"DELETE FROM dividend_events "
+            f"WHERE {_NORM_STOCK_CODE} IS NULL OR stock_code <> {_NORM_STOCK_CODE}"
+        )
+        con.execute(f"""
+            INSERT OR REPLACE INTO dividend_events BY NAME
+            SELECT {_COLUMNS} FROM dividend_events_history
+            WHERE a_ex_dividend_date IS NOT NULL
+            QUALIFY row_number() OVER (
+                PARTITION BY {_EVENT}
+                ORDER BY {_SNAPSHOT_ORDER_BY}
+            ) = 1
+        """)
+    if (
+        mig_row is None
+        or not rekeyed
+        or not snapshot_v2
+        or not {"progress_key", "event_type_key", "snapshot_clock_v2"} <= mig_cols
+    ):
+        con.execute(
+            "CREATE OR REPLACE TABLE meta.dividend_plan_migration AS "
+            "SELECT ?::BOOLEAN AS legacy_history_gap, "
+            "true AS progress_key, true AS event_type_key, true AS snapshot_clock_v2",
+            [legacy_gap],
+        )
 
 
 def _append_versions(con: duckdb.DuckDBPyConnection, csv_path: str | Path) -> None:
@@ -129,8 +246,7 @@ def _append_versions(con: duckdb.DuckDBPyConnection, csv_path: str | Path) -> No
     # Derive all optional columns from DIVIDEND_COLUMNS single source of truth.
     casts = ", ".join(
         (
-            "NULLIF(TRIM(TRY_CAST(stock_code AS VARCHAR), "
-            "' ' || chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || chr(12288)), '') AS stock_code"
+            f"{_NORM_STOCK_CODE} AS stock_code"
             if name == "stock_code"
             else f"TRY_CAST({name} AS {dtype}) AS {name}"
         )
@@ -193,21 +309,7 @@ def import_dividend_events(db_path: str | Path, csv_path: str | Path) -> tuple[i
             SEMI JOIN _div_batch USING ({_EVENT})
             QUALIFY row_number() OVER (
                 PARTITION BY {_EVENT}
-                ORDER BY GREATEST(
-                             implementation_pub_date,
-                             bonus_cancel_pub_date,
-                             shareholders_plan_pub_date,
-                             board_plan_pub_date
-                         ) DESC NULLS LAST,
-                         CASE
-                             WHEN bonus_cancel_pub_date IS NOT NULL THEN 4
-                             WHEN implementation_pub_date IS NOT NULL THEN 3
-                             WHEN shareholders_plan_pub_date IS NOT NULL THEN 2
-                             WHEN board_plan_pub_date IS NOT NULL THEN 1
-                             ELSE 0
-                         END DESC,
-                         source_record_id DESC NULLS LAST,
-                         version_key DESC
+                ORDER BY {_SNAPSHOT_ORDER_BY}
             ) = 1
         """).fetchone()[0]
         after, stocks = con.execute(

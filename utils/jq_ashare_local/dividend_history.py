@@ -148,6 +148,7 @@ def _tie_key(row: dict[str, Any]) -> tuple[Any, ...]:
         int(not bool(row["_is_zeroed_cancel"])),
         int(not bool(row["_combined_stage"])),
         _absent_or_earliest_key(row["_future_cancel_pub"]),
+        int(row["_stage_id"]),
         int(src is not None),
         src if src is not None else -1,
         "" if ver is None else str(ver),
