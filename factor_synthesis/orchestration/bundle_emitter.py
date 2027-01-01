@@ -1062,11 +1062,15 @@ def record_bundle_synthesis(
         elif target_res.get("baseline_factor"):
             baseline_factor_names.append(str(target_res["baseline_factor"]))
 
-    raw_seed = synthesis_config.get(
-        "lgb_random_state" if method == "lightgbm" else "random_state",
-        default_random_seed,
-    )
-    random_seed = int(raw_seed) if raw_seed is not None else default_random_seed
+    if method == "lightgbm":
+        from factor_synthesis.qlib_adapter.qlib_lgb_model import _resolve_lgb_random_state
+
+        random_seed = _resolve_lgb_random_state(
+            synthesis_config, default=default_random_seed
+        )
+    else:
+        raw_seed = synthesis_config.get("random_state", default_random_seed)
+        random_seed = int(raw_seed) if raw_seed is not None else default_random_seed
     record = {
         "synthesis_name": synthesis_name,
         "method": method,

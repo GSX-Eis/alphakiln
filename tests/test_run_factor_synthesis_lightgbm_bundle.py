@@ -1042,7 +1042,7 @@ def test_lgb_non_annualized_param_search_requires_no_periods_per_year(lgb_search
     assert search["metric"] == metric and np.isfinite(search["best_final_score"])
     assert search.get("effective_periods_per_year") is None
     explicit = QlibLGBWrapper(dict(cfg, periods_per_year=8760)).fit(dataset)["param_search_info"]
-    assert explicit["effective_periods_per_year"] == 8760
+    assert explicit.get("effective_periods_per_year") is None
     assert explicit["top3_results"] == search["top3_results"]
 
 
@@ -1102,5 +1102,8 @@ def test_lgb_with_scheduled_labels_and_explicit_rate(lgb_search_panel, rate, met
         panel, labels, days[0], days[24], days[26], days[34], days[35], days[-1],
     )
     dataset.raw_returns = dataset.label_df.iloc[:, 0]
+    direct = QlibLGBWrapper(cfg).fit(dataset)["param_search_info"]
+    assert direct["metric"] == metric and np.isfinite(direct["best_final_score"])
+    assert direct.get("effective_periods_per_year") is None
     with pytest.raises(ValueError, match="resolved annualization horizon"):
-        QlibLGBWrapper(cfg).fit(dataset)
+        QlibLGBWrapper(dict(cfg, lgb_param_search_metric="topk_sharpe")).fit(dataset)
