@@ -213,13 +213,15 @@ def validate_synthesis_options(config: dict[str, Any]) -> None:
     top_m = config.get("rerank_top_m", 10)
     if isinstance(top_m, bool) or not isinstance(top_m, Integral) or top_m < 1:
         raise ValueError("param_search_metric rerank_top_m must be a positive integer")
+    if "alpha_grid" in config:
+        raise ValueError("Unsupported alpha_grid, use lasso_alpha_range instead")
+    truncate = config.get("eval_truncate_bottom_pct", 0)
+    if isinstance(truncate, bool) or not isinstance(truncate, Real) or not 0 <= truncate < 1:
+        raise ValueError("param_search_metric requires 0 <= eval_truncate_bottom_pct < 1")
     if config.get("method") != "lightgbm":
         model = str(config.get("model_type", "lasso")).lower()
         default = "pinball_score" if model == "quantile_elasticnet" else "mse"
         metric = config.get("param_search_metric", default)
-        truncate = config.get("eval_truncate_bottom_pct", 0)
-        if isinstance(truncate, bool) or not isinstance(truncate, Real) or not 0 <= truncate < 1:
-            raise ValueError("param_search_metric requires 0 <= eval_truncate_bottom_pct < 1")
         if metric == "pinball_score" and model != "quantile_elasticnet":
             raise ValueError("param_search_metric=pinball_score requires quantile_elasticnet")
         if config.get("quantile_tau", 0.8) is None:
@@ -250,6 +252,7 @@ class SynthesisMethodConfig(_StrictSynthesisModel):
     factor_group: str
     model_type: LinearModelType | None = None
     lasso_use_cv: bool = True
+    alpha: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
     quantile_tau: float = Field(default=0.8, gt=0, lt=1)
     lasso_n_jobs: int = 1
     random_state: int | None = None

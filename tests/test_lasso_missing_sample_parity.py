@@ -1252,11 +1252,15 @@ def test_quantile_r2_intercept_only_winner_replays(tmp_path):
 @pytest.mark.parametrize("foldwise", [False, True])
 def test_ridge_keeps_native_r2_without_custom_cv(foldwise):
     days, panel, labels, cfg = _objective_panel("ridge", "r2", foldwise)
-    cfg.update(lasso_use_cv=False, lasso_alpha_range=[1., 1000.])
+    cfg.update(lasso_use_cv=True, lasso_alpha_range=[1., 1000.])
     _, info = _run_objective(days, panel, labels, cfg)
     assert info["cv_metric"] == "r2"
     assert info["alpha"] == pytest.approx(1000.)
     assert info["cv_score"] == pytest.approx(.49980456213317026)
+    assert (info["l1_ratio"], info["l1_ratio_grid"]) == (0., [0.])
+    cfg["lasso_use_cv"] = False
+    with pytest.raises(ValueError, match="alpha"):
+        _run_objective(days, panel, labels, cfg)
 
 
 def test_quantile_pinball_is_saved_as_fit_evidence(tmp_path):
