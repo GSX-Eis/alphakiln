@@ -623,7 +623,7 @@ def test_c6_same_cutoff_latest_nan_followed_by_older_period_and_multi_fallback(o
         ('000001.XSHE', date(2025, 9, 30), _utc(2025, 10, 28, 16, 0), 'v1', 60.0),
         # Same cutoff t1: Q3 2025 -> NaN followed by older Q1 2025 arriving valid
         ('000001.XSHE', date(2025, 9, 30), _utc(2025, 11, 10, 16, 0), 'v2', np.nan),
-        ('000001.XSHE', date(2025, 3, 31), _utc(2025, 11, 10, 16, 0), 'v1', 12.0),
+        ('000001.XSHE', date(2025, 3, 31), _utc(2025, 11, 10, 16, 1), 'v1', 12.0),
         # t2: Q2 2025 -> NaN (latest falls back to Q1 2025)
         ('000001.XSHE', date(2025, 6, 30), _utc(2025, 11, 20, 16, 0), 'v2', np.nan),
         # t3: Q1 2025 -> NaN (latest falls back to FY 2024)
