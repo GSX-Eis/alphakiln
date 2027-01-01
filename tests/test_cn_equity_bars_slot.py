@@ -5951,14 +5951,39 @@ def test_nere3854_c2_i1_i2_intraday_session_close_boundary(base_mini_db: Path, b
         assert (out_n["available_at_utc"] == pd.Timestamp("2026-01-08T07:00:00Z")).all()
         assert (out_n["close"] == 3020.0).all()
 
+    # R1 P1-2: unseen same-day or holiday NULL in a BIGINT column must not alter prefix integer dtype (int64 -> Int64).
+    db_int = _make_index_bars_db(base_mini_db, tmp_path / "idx_c2_integer_prefix.duckdb")
+    with duckdb.connect(str(db_int)) as conn:
+        conn.execute("ALTER TABLE main.index_bars_1d ALTER COLUMN volume TYPE BIGINT")
 
+    def _read_int_volume() -> pd.DataFrame:
+        with _open_ro(db_int) as conn:
+            slot_i = build_cn_equity_bars(conn, start="2026-01-08")
+            g_i = slot_i.calendar.bar_grid("5min", "2026-01-08", "2026-01-08").iloc[:1]
+            return slot_i.aux_features.read_index_bars(g_i, index_id="000300.XSHG", fields=("volume",))
+
+    before_int = _read_int_volume()
+    assert before_int["volume"].dtype == np.dtype("int64")
+    with duckdb.connect(str(db_int)) as conn:
+        conn.execute(
+            "UPDATE main.index_bars_1d SET volume = NULL "
+            "WHERE index_code = '000300.XSHG' AND trade_date = DATE '2026-01-08'"
+        )
+        conn.execute(
+            "INSERT INTO main.index_bars_1d (index_code, trade_date, open, high, low, close, volume) "
+            "VALUES ('000300.XSHG', DATE '2026-01-07', 3000.0, 3000.0, 3000.0, 3000.0, NULL)"
+        )
+    pd.testing.assert_frame_equal(before_int, _read_int_volume())
+
+
+@pytest.mark.parametrize("narrow_start", ["2026-01-08", "2026-01-07"])
 def test_nere3854_c3_i2_holiday_weekend_ghost_free_and_narrow_calendar(
-    base_mini_db: Path, base_calendar, tmp_path: Path,
+    base_mini_db: Path, base_calendar, tmp_path: Path, narrow_start: str,
 ) -> None:
     """NERE-3854 C3 (I2): holiday/weekend rows in index_bars_1d yield zero ghost bars and cross-holiday pullback."""
     db = _make_index_bars_db(
         base_mini_db,
-        tmp_path / "idx_c3.duckdb",
+        tmp_path / f"idx_c3_{narrow_start}.duckdb",
         extra_sqls=(
             ("INSERT INTO main.index_bars_1d (index_code, trade_date, open, high, low, close, volume) "
              "VALUES ('000300.XSHG', DATE '2026-01-07', 9e5, 9e5, 9e5, 9e5, 1.0), "
@@ -5990,8 +6015,8 @@ def test_nere3854_c3_i2_holiday_weekend_ghost_free_and_narrow_calendar(
         assert (mon["available_at_utc"] == pd.Timestamp("2026-01-09T07:00:00Z")).all()
         assert (mon["close"] == 3030.0).all()
 
-        # Narrow calendar starting on 2026-01-08 still resolves prior session 2026-01-06 via wide calendar.
-        narrow = build_cn_equity_bars(conn, start="2026-01-08")
+        # R1 P1-1: narrow calendar starting on either trading day 2026-01-08 or holiday 2026-01-07 resolves prior session 2026-01-06.
+        narrow = build_cn_equity_bars(conn, start=narrow_start)
         out_narrow = narrow.aux_features.read_index_bars(
             g5m.loc[g5m["session_id"] == "2026-01-08"].iloc[:2], index_id="000300.XSHG",
         )

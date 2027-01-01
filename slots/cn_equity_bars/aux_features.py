@@ -288,15 +288,19 @@ class CnEquityAuxFeatures:
         is_intraday = base['timestamp_utc'].lt(sess_close_utc)
         expected_sids, expected_avail = base['session_id'].copy(), sess_close_utc.copy()
         if is_intraday.any():
-            intraday_sids = sorted(base.loc[is_intraday, 'session_id'].unique().tolist())
-            if pd.Timestamp(intraday_sids[0]) <= cal.start and cal is self.calendar:
-                cal = self._ensure_wide_calendar()
             prev_sid_map: dict[str, str] = {}
-            for sid in intraday_sids:
+            for sid in sorted(base.loc[is_intraday, 'session_id'].unique().tolist()):
                 try:
-                    prev_sid_map[sid] = cal.previous_sessions(sid, 1)[0].strftime('%Y-%m-%d')
+                    prev_day = cal.previous_sessions(sid, 1)[0]
                 except CalendarCoverageError as exc:
-                    raise MissingNativeFieldError(req[0], table='index_bars_1d', reason=f'missing_prior_session:{sid}') from exc
+                    if cal is not self.calendar:
+                        raise MissingNativeFieldError(req[0], table='index_bars_1d', reason=f'missing_prior_session:{sid}') from exc
+                    cal = self._ensure_wide_calendar()
+                    try:
+                        prev_day = cal.previous_sessions(sid, 1)[0]
+                    except CalendarCoverageError as wide_exc:
+                        raise MissingNativeFieldError(req[0], table='index_bars_1d', reason=f'missing_prior_session:{sid}') from wide_exc
+                prev_sid_map[sid] = prev_day.strftime('%Y-%m-%d')
             prev_close_map = self._session_close_map(pd.Series([pd.Timestamp(s) for s in prev_sid_map.values()]))
             mapped_prev = base.loc[is_intraday, 'session_id'].map(prev_sid_map)
             expected_sids.loc[is_intraday] = mapped_prev
@@ -305,13 +309,12 @@ class CnEquityAuxFeatures:
                 raise MissingNativeFieldError(req[0], table='index_bars_1d', reason=f'missing_prior_session:{expected_sids.loc[expected_avail.isna()].iloc[0]}')
 
         cutoff_utc = base['timestamp_utc'].max()
-        min_expected_day = pd.Timestamp(expected_sids.min()).date()
-        max_grid_local_day = max(max_day.date(), cutoff_utc.tz_convert(TIMEZONE).date())
+        expected_dates = sorted({pd.Timestamp(s).date() for s in expected_sids})
         aliases = {f'_f{i}': f for i, f in enumerate(req)}
         sel = [f'CAST({clock_ident} AS DATE) AS _clock_val', *(f'{validate_sql_identifier(src, field_name="index bar field")} AS {a}' for a, src in aliases.items())]
         rows = self.connection.execute(
-            f'SELECT {", ".join(sel)} FROM main.index_bars_1d WHERE {key_ident} = ? AND CAST({clock_ident} AS DATE) BETWEEN ? AND ?',
-            [index_id, min_expected_day, max_grid_local_day],
+            f'SELECT {", ".join(sel)} FROM main.index_bars_1d WHERE {key_ident} = ? AND CAST({clock_ident} AS DATE) IN (SELECT unnest(?))',
+            [index_id, expected_dates],
         ).fetchdf()
         if rows.empty:
             raise MissingNativeFieldError(req[0], table='index_bars_1d', reason=f'missing_index_coverage:{index_id}')
