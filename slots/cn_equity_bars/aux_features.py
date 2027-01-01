@@ -24,6 +24,8 @@ from .native_schema import BAR_KEYS, MissingNativeFieldError, PROVIDER_KIND, TIM
 
 _RESERVED = frozenset({*BAR_KEYS, 'available_at_utc'})
 _INDEX_RESERVED = frozenset({*_RESERVED, 'index_id'})
+_INDEX_NUMERIC_FIELDS: frozenset[str] = frozenset({'open', 'high', 'low', 'close', 'volume', 'money'})
+_TZ_AWARE_TIMESTAMP_TYPES: frozenset[str] = frozenset({'TIMESTAMPTZ', 'TIMESTAMP WITH TIME ZONE'})
 _REPORT_DATE_FALLBACK_TABLES: dict[tuple[str, str], str] = {
     ('main', 'fundamental_indicator_events'): 'stat_date',
 }
@@ -74,6 +76,7 @@ def _apply_report_period_visibility(events: pd.DataFrame, *, cutoff_utc: pd.Time
     if out.empty:
         return out
     out['_rev_report_date'] = rep_days.loc[valid]
+    out['_rev_disclosed_at_utc'] = out['available_at_utc']
     rep_valid = rep_utc.loc[valid]
     out['available_at_utc'] = out['available_at_utc'].where(out['available_at_utc'] >= rep_valid, rep_valid).astype('datetime64[ns, UTC]')
     return out.loc[out['available_at_utc'].le(cutoff_utc)].reset_index(drop=True)
@@ -97,15 +100,31 @@ def _parse_utc_timestamps(series: pd.Series) -> pd.Series:
     return pd.Series(parsed, index=series.index, dtype='datetime64[ns, UTC]')
 
 
-def _has_null_or_non_finite(series: pd.Series) -> bool:
+def _is_finite_real_scalar(value: object) -> bool:
+    if isinstance(value, (bool, np.bool_)):
+        return False
+    if isinstance(value, Decimal):
+        return value.is_finite()
+    if isinstance(value, (int, np.integer)):
+        return True
+    if isinstance(value, (float, np.floating)):
+        return isfinite(value)
+    return False
+
+
+def _has_null_or_non_finite(series: pd.Series, *, require_numeric: bool = False) -> bool:
     if series.isna().any():
         return True
     if pd.api.types.is_bool_dtype(series.dtype):
+        return require_numeric
+    if pd.api.types.is_integer_dtype(series.dtype):
         return False
-    if pd.api.types.is_numeric_dtype(series.dtype):
+    if pd.api.types.is_float_dtype(series.dtype):
         return not bool(np.isfinite(series.to_numpy(dtype=float)).all())
+    if require_numeric:
+        return series.dtype != object or any(not _is_finite_real_scalar(v) for v in series)
     if series.dtype == object:
-        return any(isinstance(v, (float, np.floating, Decimal)) and not isfinite(v) for v in series)
+        return any(isinstance(v, (float, np.floating, Decimal)) and not _is_finite_real_scalar(v) for v in series)
     return False
 
 
@@ -179,6 +198,9 @@ class CnEquityAuxFeatures:
         cols = dict(self.connection.execute('SELECT column_name, data_type FROM information_schema.columns WHERE table_schema=? AND table_name=? ORDER BY ordinal_position', [schema, rel]).fetchall())
         if not cols:
             raise MissingNativeFieldError(next(iter(fields.values())), table=table, reason='table_missing')
+        is_statement_table = (schema, rel) in _STATEMENT_FILTER_TABLES
+        if is_statement_table and 'report_date' not in cols and 'stat_date' in cols:
+            raise MissingNativeFieldError('report_date', table=table, reason='columns_missing')
         key_col, clock_col = next((c for c in clock.instrument if c in cols), None), clock.columns[0]
         report_date_col = _resolve_report_date_col(schema, rel, cols)
         missing = [c for c in fields.values() if c not in cols]
@@ -195,7 +217,6 @@ class CnEquityAuxFeatures:
 
         where_clauses = [f'{validate_sql_identifier(key_col)} IN (SELECT unnest(?))']
         params: list[object] = [sorted(set(instruments))]
-        is_statement_table = (schema, rel) in _STATEMENT_FILTER_TABLES
         for col_name, val, default_val in (
             ('statement_scope', statement_scope, _DEFAULT_STATEMENT_SCOPE),
             ('report_type', report_type, _DEFAULT_REPORT_TYPE),
@@ -208,10 +229,27 @@ class CnEquityAuxFeatures:
             elif val != default_val:
                 raise MissingNativeFieldError(col_name, table=table, reason='columns_missing')
 
-        if clock.kind == 'published' and 'announced_at_utc' not in cols and cols[clock_col].strip().upper() == 'DATE':
-            max_pub_date = cutoff_utc.tz_convert(TIMEZONE).date() - timedelta(days=1)
-            where_clauses.append(f'{validate_sql_identifier(clock_col)} <= ?')
-            params.append(max_pub_date)
+        local_day = cutoff_utc.tz_convert(TIMEZONE).date()
+        if (
+            (schema, rel) in _PIT_FINANCIAL_REPORT_TABLES
+            and report_date_col is not None
+            and cols[report_date_col].strip().upper() == 'DATE'
+        ):
+            where_clauses.append(f'{validate_sql_identifier(report_date_col)} <= ?')
+            params.append(local_day)
+
+        if clock.kind == 'published' and cols[clock_col].strip().upper() == 'DATE':
+            max_pub_date = local_day - timedelta(days=1)
+            clock_ident = validate_sql_identifier(clock_col)
+            if 'announced_at_utc' not in cols:
+                where_clauses.append(f'{clock_ident} <= ?')
+                params.append(max_pub_date)
+            elif cols['announced_at_utc'].strip().upper() in _TZ_AWARE_TIMESTAMP_TYPES:
+                ann_ident = validate_sql_identifier('announced_at_utc')
+                where_clauses.append(
+                    f'(({ann_ident} IS NOT NULL AND {ann_ident} <= ?) OR ({ann_ident} IS NULL AND {clock_ident} <= ?))'
+                )
+                params.extend([cutoff_utc.to_pydatetime(), max_pub_date])
 
         rev_pairs: list[tuple[str, str]] = []
         if report_date_col is not None:
@@ -275,6 +313,9 @@ class CnEquityAuxFeatures:
             else:
                 if validate_qualified_table(table) in _PIT_FINANCIAL_REPORT_TABLES:
                     events = _apply_report_period_visibility(events, cutoff_utc=cutoff)
+                    if '_rev_disclosed_at_utc' in events.columns and '_rev_report_date' in rev_cols:
+                        idx = rev_cols.index('_rev_report_date') + 1
+                        rev_cols = [*rev_cols[:idx], '_rev_disclosed_at_utc', *rev_cols[idx:]]
                 part = align_pit_events_to_grid(base, events, value_columns=list(aliases), revision_columns=rev_cols).rename(columns={f'_f{i}': out for i, out in enumerate(fmap)})
             parts.append(part)
         if len(parts) == 1:
@@ -475,7 +516,7 @@ class CnEquityAuxFeatures:
         if mismatch.any():
             raise MissingNativeFieldError(req[0], table='index_bars_1d', reason=f'missing_index_observation:{index_id}:{expected_sids.loc[mismatch].iloc[0]}')
         for alias, field in aliases.items():
-            if _has_null_or_non_finite(aligned[alias]):
+            if _has_null_or_non_finite(aligned[alias], require_numeric=field in _INDEX_NUMERIC_FIELDS):
                 raise MissingNativeFieldError(field, table='index_bars_1d', reason=f'non_finite_or_null:{index_id}')
         return aligned.rename(columns=aliases)[['index_id', 'timestamp_utc', 'session_id', 'available_at_utc', *req]]
 
