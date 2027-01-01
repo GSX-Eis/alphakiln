@@ -283,6 +283,8 @@ def test_bundle_isolates_module_lambda_bindings_and_preserves_shadows(tmp_path, 
          'unsupported_class_binding_for_namespace_isolation: offset'),
         ('def helper():\n    return 1\nclass Factor:\n    ref = helper\n    def helper(self):\n        return 2\n',
          'unsupported_class_binding_for_namespace_isolation: helper'),
+        ('class Helper:\n    VAL = 2\nclass Factor:\n    ref = Helper\n    class Helper:\n        VAL = 5\n',
+         'unsupported_class_binding_for_namespace_isolation: Helper'),
         ('EXPRESSION_CODE = "a"\nclass Factor:\n    EXPRESSION_CODE = EXPRESSION_CODE\n',
          'unsupported_class_binding_for_namespace_isolation'),
         ('EXPRESSION_CODE = "a"\nclass Factor:\n    value = EXPRESSION_CODE\n    EXPRESSION_CODE = "b"\n',
@@ -576,9 +578,96 @@ class {cls_name}(FactorBase):
     beta_val = float(module.FactorBeta.calculate_factor(None, frame).iloc[-1, 0])
     assert (alpha_val, beta_val) == (11.0 + 2 + 3, 11.0 + 5 + 6)
     bundle_text = out.read_text(encoding='utf-8')
-    assert 'class FactorAlpha_Helper' in bundle_text
-    assert 'class FactorBeta_Helper' in bundle_text
+    assert 'class _ak_cls_FactorAlpha_Helper' in bundle_text
+    assert 'class _ak_cls_FactorBeta_Helper' in bundle_text
     assert 'class FactorAlpha(' in bundle_text and 'class FactorBeta(' in bundle_text
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_internal_class_cannot_overwrite_public_entry(tmp_path, monkeypatch, reverse):
+    """NERE-3890 Gate 1 R1 P1-1 (I5): internal helper class never collides with another factor's public class."""
+    import sys
+    for name in ('factor_base', 'utils.factor_base', 'jq_adapter', 'utils.jq_adapter'):
+        monkeypatch.setitem(sys.modules, name, sys.modules.get(name))
+    a, b, out = (tmp_path / f'{s}.py' for s in ('a', 'b', 'bundle'))
+    contract = '    FACTOR_CONTRACT = {"lookback_sessions": 2, "required_fields": ("close",)}\n'
+    header = 'from utils.factor_base import FactorBase\n'
+    a.write_text(header + 'class Helper: VAL = 2\nclass First(FactorBase):\n'
+                 + contract + '    def calculate_factor(self, data): return Helper.VAL\n')
+    b.write_text(header + 'class First_Helper(FactorBase):\n    VAL = 5\n'
+                 + contract + '    def calculate_factor(self, data): return 5\n')
+    files = [str(b), str(a)] if reverse else [str(a), str(b)]
+    assert builder.build_jq_strategy_main([
+        '--public', '--factor-files', *files, '--single-file', '--out', str(out),
+    ]) == 0
+    ns = {'__name__': 'review_bundle'}
+    exec(out.read_text(), ns)
+    assert tuple(ns[n].calculate_factor(None, None) for n in ('First', 'First_Helper')) == (2, 5)
+
+
+def test_public_entries_in_one_source_share_class_identity(tmp_path, monkeypatch):
+    """NERE-3890 Gate 1 R1 P1-2 (I5): co-located FactorBase classes preserve shared class identity."""
+    import sys
+    for name in ('factor_base', 'utils.factor_base', 'jq_adapter', 'utils.jq_adapter'):
+        monkeypatch.setitem(sys.modules, name, sys.modules.get(name))
+    src, out = tmp_path / 'factors.py', tmp_path / 'bundle.py'
+    contract = '    FACTOR_CONTRACT = {"lookback_sessions": 2, "required_fields": ("close",)}\n'
+    src.write_text('from utils.factor_base import FactorBase\nclass First(FactorBase):\n'
+                   + contract + '    def calculate_factor(self, data): return isinstance(data, Second)\n'
+                   + 'class Second(FactorBase):\n' + contract
+                   + '    def calculate_factor(self, data): return 5\n')
+    assert builder.build_jq_strategy_main([
+        '--public', '--factor-files', str(src), '--single-file', '--out', str(out),
+    ]) == 0
+    ns = {'__name__': 'review_bundle'}
+    exec(out.read_text(), ns)
+    assert ns['First'].calculate_factor(None, object.__new__(ns['Second']))
+
+
+@pytest.mark.parametrize(
+    ('case_id', 'sources', 'prefixes', 'check'),
+    [
+        (
+            'p1_3_dunder_helper',
+            ['def __helper__(): return 2\ndef read(): return __helper__()\n',
+             'def __helper__(): return 5\ndef read(): return __helper__()\n'],
+            ['First', 'Second'],
+            lambda ns: (ns['First_read'](), ns['Second_read']()) == (2, 5),
+        ),
+        (
+            'p1_4_import_augassign',
+            ['from math import pi as value\nvalue += 2\ndef read(): return value\n',
+             'from math import pi as value\nvalue += 5\ndef read(): return value\n'],
+            ['First', 'Second'],
+            lambda ns: (
+                ns['First_read']() == pytest.approx(3.141592653589793 + 2)
+                and ns['Second_read']() == pytest.approx(3.141592653589793 + 5)
+                and 'value' not in ns
+            ),
+        ),
+        (
+            'p1_5_global_nested_def',
+            ['def read():\n    global state\n    def state(): return 3\n    return state()\n',
+             'def read():\n    global state\n    class state:\n        VAL = 7\n    return state.VAL\n'],
+            ['First', 'Second'],
+            lambda ns: (ns['First_read'](), ns['Second_read']()) == (3, 7) and 'state' not in ns,
+        ),
+        (
+            'p1_6_nested_class_shadow',
+            ['class Helper: VAL = 2\nclass First:\n    class Helper: VAL = 5\n'
+             '    def read(self): return self.Helper.VAL + Helper.VAL\n'],
+            ['First'],
+            lambda ns: ns['First']().read() == 7,
+        ),
+    ],
+)
+def test_namespace_isolation_r1_regressions(case_id, sources, prefixes, check):
+    """NERE-3890 Gate 1 R1 P1-3..P1-6 (I5): dunder helpers, import AugAssign, global nested defs, and nested class shadow."""
+    from targets.jq_cloud._build.ast_rewriter import rename_top_level_functions
+
+    ns = {}
+    exec('\n'.join(rename_top_level_functions(s, p) for s, p in zip(sources, prefixes)), ns)
+    assert check(ns), case_id
 
 
 def test_namespace_isolation_preserves_nested_lexical_scopes():

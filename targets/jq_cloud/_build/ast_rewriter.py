@@ -6,13 +6,7 @@ import symtable
 from typing import Callable, Collection, Iterator
 
 _CONTROL_FLOW_NODES: tuple[type[ast.AST], ...] = (
-    ast.If,
-    ast.Try,
-    ast.For,
-    ast.AsyncFor,
-    ast.While,
-    ast.With,
-    ast.AsyncWith,
+    ast.If, ast.Try, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith,
     *((ast.Match,) if hasattr(ast, "Match") else ()),
     *((ast.TryStar,) if hasattr(ast, "TryStar") else ()),
 )
@@ -102,6 +96,30 @@ class ModuleSymbolTable:
     public_classes: frozenset[str]
     isolated_symbols: frozenset[str]
     imported_bindings: frozenset[str]
+    isolated_classes: frozenset[str] = frozenset()
+
+
+def _collect_factor_base_classes(tree: ast.Module) -> set[str]:
+    """Identify top-level classes inheriting (directly or transitively) from FactorBase."""
+    base_names = {"FactorBase"} | {
+        alias.asname or alias.name
+        for node in tree.body if isinstance(node, ast.ImportFrom)
+        for alias in node.names if alias.name == "FactorBase"
+    }
+    top_classes = [n for n in tree.body if isinstance(n, ast.ClassDef)]
+    public: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for cls in top_classes:
+            if cls.name not in public and any(
+                (isinstance(b, ast.Name) and (b.id in base_names or b.id in public))
+                or (isinstance(b, ast.Attribute) and b.attr == "FactorBase")
+                for b in cls.bases
+            ):
+                public.add(cls.name)
+                changed = True
+    return public
 
 
 def collect_module_symbol_table(
@@ -111,25 +129,30 @@ def collect_module_symbol_table(
     root_scope: symtable.SymbolTable | None = None,
 ) -> ModuleSymbolTable:
     """Build the unified top-level symbol table for *tree*."""
-    preserved = frozenset(preserved_classes)
+    preserved = frozenset(preserved_classes) | _collect_factor_base_classes(tree)
     public_classes: set[str] = set()
     isolated: set[str] = set()
+    isolated_classes: set[str] = set()
     imported: set[str] = set()
+    deleted: set[str] = set()
 
     for sub_node in tree.body:
         if isinstance(sub_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if not _is_dunder(sub_node.name):
-                isolated.add(sub_node.name)
+            isolated.add(sub_node.name)
         elif isinstance(sub_node, ast.ClassDef):
             if sub_node.name in preserved:
                 public_classes.add(sub_node.name)
-            elif not _is_dunder(sub_node.name):
+            else:
                 isolated.add(sub_node.name)
+                isolated_classes.add(sub_node.name)
         elif isinstance(sub_node, ast.Assign):
             for target in sub_node.targets:
                 isolated.update(extract_target_names(target))
         elif isinstance(sub_node, (ast.AnnAssign, ast.AugAssign)):
             isolated.update(extract_target_names(sub_node.target))
+        elif isinstance(sub_node, ast.Delete):
+            for target in sub_node.targets:
+                deleted.update(extract_target_names(target))
         elif isinstance(sub_node, ast.Import):
             for alias in sub_node.names:
                 imported.add(alias.asname or alias.name.split(".")[0])
@@ -141,13 +164,16 @@ def collect_module_symbol_table(
         if not isinstance(sub_node, _CONTROL_FLOW_NODES):
             isolated.update(_collect_module_named_exprs(sub_node))
 
-    isolated.update(_collect_global_written_bindings(tree, root_scope) - imported)
+    isolated.update(deleted & imported)
+    isolated.update(_collect_global_written_bindings(tree, root_scope))
     isolated.difference_update(public_classes)
+    isolated_classes.difference_update(public_classes)
 
     return ModuleSymbolTable(
         public_classes=frozenset(public_classes),
         isolated_symbols=frozenset(isolated),
         imported_bindings=frozenset(imported),
+        isolated_classes=frozenset(isolated_classes),
     )
 
 
@@ -156,21 +182,21 @@ def _walk_block_bindings(
     *,
     on_binding: Callable[[str], None],
     on_delete: Callable[[str], None],
-    on_funcdef: Callable[[str], None],
+    on_def: Callable[[str], None],
 ) -> None:
     """Inspect bindings and deletes in a statement block without entering nested bodies."""
     stack: list[ast.AST] = list(roots)
     while stack:
         cur = stack.pop()
         if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            on_funcdef(cur.name)
+            on_def(cur.name)
             stack.extend(cur.decorator_list)
             stack.extend(_iter_arg_outer_exprs(cur.args))
             if cur.returns is not None:
                 stack.append(cur.returns)
             continue
         if isinstance(cur, ast.ClassDef):
-            on_binding(cur.name)
+            on_def(cur.name)
             stack.extend(cur.decorator_list)
             stack.extend(cur.bases)
             stack.extend(kw.value for kw in cur.keywords)
@@ -224,6 +250,7 @@ class ASTPrefixer(ast.NodeTransformer):
         source_code: str | None = None,
         *,
         preserved_classes: Collection[str] | None = None,
+        reserved_names: Collection[str] | None = None,
     ):
         if not prefix or not prefix.isidentifier():
             raise ValueError("Prefix must be a valid Python identifier.")
@@ -231,8 +258,10 @@ class ASTPrefixer(ast.NodeTransformer):
         self._preserved_classes: frozenset[str] = (
             frozenset({prefix}) if preserved_classes is None else frozenset(preserved_classes)
         )
+        self._reserved_names: frozenset[str] = frozenset(reserved_names or ())
         self.symbol_table = ModuleSymbolTable(frozenset(), frozenset(), frozenset())
         self._top_level_symbols: set[str] = set()
+        self._rename_map: dict[str, str] = {}
         self._scope_stack: list[symtable.SymbolTable] = []
         self._consumed_child_indices: list[set[int]] = []
         self._original_scope_names: dict[int, str] = {}
@@ -242,7 +271,27 @@ class ASTPrefixer(ast.NodeTransformer):
             self._consumed_child_indices.append(set())
 
     def _prefixed(self, name: str) -> str:
-        return f"{self.prefix}_{name}"
+        return self._rename_map.get(name, f"{self.prefix}_{name}")
+
+    def _build_rename_map(self, tree: ast.Module) -> dict[str, str]:
+        used = set(self._reserved_names) | set(self.symbol_table.public_classes) | (
+            self.symbol_table.imported_bindings - self._top_level_symbols
+        )
+        for node in ast.walk(tree):
+            ident = node.id if isinstance(node, ast.Name) else (
+                node.name if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else None
+            )
+            if ident is not None and ident not in self._top_level_symbols:
+                used.add(ident)
+        rename_map: dict[str, str] = {}
+        for name in sorted(self._top_level_symbols):
+            base = f"_ak_cls_{self.prefix}_{name}" if name in self.symbol_table.isolated_classes else f"{self.prefix}_{name}"
+            candidate, suffix = base, 1
+            while candidate in used:
+                candidate, suffix = f"{base}_{suffix}", suffix + 1
+            used.add(candidate)
+            rename_map[name] = candidate
+        return rename_map
 
     @staticmethod
     def _target_names(node: ast.AST) -> Iterator[str]:
@@ -329,6 +378,9 @@ class ASTPrefixer(ast.NodeTransformer):
         self._visit_arguments_in_outer_scope(node.args)
         if node.returns is not None:
             node.returns = self.visit(node.returns)
+        if self._should_rename_name(node.name, ast.Store()):
+            self._original_scope_names[id(node)] = node.name
+            node.name = self._prefixed(node.name)
         child_scope = self._push_scope(node)
         try:
             node.body = [self.visit(statement) for statement in node.body]
@@ -413,12 +465,7 @@ class ASTPrefixer(ast.NodeTransformer):
             if name not in isolated:
                 names.add(name)
 
-        _walk_block_bindings(
-            [node],
-            on_binding=names.add,
-            on_delete=on_delete,
-            on_funcdef=names.add,
-        )
+        _walk_block_bindings([node], on_binding=names.add, on_delete=on_delete, on_def=names.add)
         if names:
             return type(node).__name__, sorted(names)[0]
         return None
@@ -458,49 +505,31 @@ class ASTPrefixer(ast.NodeTransformer):
             if name in isolated and not _is_declared_global(name):
                 conflicts.add(name)
 
-        def record_funcdef(name: str) -> None:
+        def record_def(name: str) -> None:
             if _is_referenced(name):
                 record(name)
 
-        _walk_block_bindings(
-            node.body,
-            on_binding=record,
-            on_delete=record,
-            on_funcdef=record_funcdef,
-        )
+        _walk_block_bindings(node.body, on_binding=record, on_delete=record, on_def=record_def)
         return sorted(conflicts)[0] if conflicts else None
 
     def visit_Module(self, node: ast.Module) -> ast.Module:
         """
         Build the unified top-level symbol table, enforce control-flow
-        isolation boundaries, prefix top-level function/internal-class
-        definitions, and rewrite all symbol references/stores/deletes.
+        isolation boundaries, allocate collision-free isolated names, and
+        rewrite all symbol definitions/imports/references/stores/deletes.
         """
         root_scope = self._scope_stack[0] if self._scope_stack else None
         self.symbol_table = collect_module_symbol_table(
-            node,
-            preserved_classes=self._preserved_classes,
-            root_scope=root_scope,
+            node, preserved_classes=self._preserved_classes, root_scope=root_scope,
         )
         self._top_level_symbols = set(self.symbol_table.isolated_symbols)
-
+        self._rename_map = self._build_rename_map(node)
         for sub_node in node.body:
             if isinstance(sub_node, _CONTROL_FLOW_NODES):
                 unsupported = self._unsupported_control_flow_binding(sub_node)
                 if unsupported is not None:
                     kind, name = unsupported
-                    raise ValueError(
-                        f"unsupported_module_binding_in_control_flow: {name} ({kind})"
-                    )
-
-        for sub_node in node.body:
-            if (
-                isinstance(sub_node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-                and sub_node.name in self._top_level_symbols
-            ):
-                self._original_scope_names[id(sub_node)] = sub_node.name
-                sub_node.name = self._prefixed(sub_node.name)
-
+                    raise ValueError(f"unsupported_module_binding_in_control_flow: {name} ({kind})")
         return self.generic_visit(node)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.FunctionDef:
@@ -514,6 +543,9 @@ class ASTPrefixer(ast.NodeTransformer):
         node.bases = [self.visit(base) for base in node.bases]
         for keyword in node.keywords:
             keyword.value = self.visit(keyword.value)
+        if self._should_rename_name(node.name, ast.Store()):
+            self._original_scope_names[id(node)] = node.name
+            node.name = self._prefixed(node.name)
         child_scope = self._push_scope(node)
         try:
             unsupported = self._unsupported_class_binding(node, child_scope)
@@ -525,6 +557,29 @@ class ASTPrefixer(ast.NodeTransformer):
         finally:
             self._pop_scope(child_scope)
         return node
+
+    def visit_Import(self, node: ast.Import) -> ast.Import:
+        for alias in node.names:
+            local_name = alias.asname or alias.name.split(".")[0]
+            if self._should_rename_name(local_name, ast.Store()):
+                if alias.asname is None and "." in alias.name:
+                    raise ValueError(f"unsupported_dotted_import_rebinding: {local_name}")
+                alias.asname = self._prefixed(local_name)
+        return node
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> ast.ImportFrom:
+        for alias in node.names:
+            if alias.name == "*":
+                continue
+            local_name = alias.asname or alias.name
+            if self._should_rename_name(local_name, ast.Store()):
+                alias.asname = self._prefixed(local_name)
+        return node
+
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> ast.ExceptHandler:
+        if node.name and self._should_rename_name(node.name, ast.Store()):
+            node.name = self._prefixed(node.name)
+        return self.generic_visit(node)
 
     def visit_Lambda(self, node: ast.Lambda) -> ast.Lambda:
         return self._visit_lambda(node)
@@ -558,6 +613,7 @@ def rename_top_level_functions(
     prefix: str,
     *,
     preserved_classes: Collection[str] | None = None,
+    reserved_names: Collection[str] | None = None,
 ) -> str:
     """
     Parses Python source code, renames top-level functions, internal helper
@@ -568,7 +624,10 @@ def rename_top_level_functions(
         source_code: The Python source code to transform.
         prefix: The unique prefix to add to isolated module symbols.
         preserved_classes: Top-level class names to leave unprefixed as public
-            entry classes. Defaults to ``{prefix}``.
+            entry classes. Defaults to ``{prefix}`` plus ``FactorBase``
+            subclasses.
+        reserved_names: Additional names that isolated symbols must not collide
+            with.
 
     Returns:
         The transformed Python source code.
@@ -577,7 +636,12 @@ def rename_top_level_functions(
         return source_code
         
     tree = ast.parse(source_code)
-    transformer = ASTPrefixer(prefix, source_code, preserved_classes=preserved_classes)
+    transformer = ASTPrefixer(
+        prefix,
+        source_code,
+        preserved_classes=preserved_classes,
+        reserved_names=reserved_names,
+    )
     transformed_tree = transformer.visit(tree)
     ast.fix_missing_locations(transformed_tree)
     # The unparse function was added in Python 3.9. Generated source is
