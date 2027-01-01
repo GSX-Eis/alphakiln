@@ -80,12 +80,12 @@ datasets:
       kind: published
       columns: [pub_date]
       instrument: [instrument_id]
-    natural_key: [instrument_id, report_date, pub_date]
+    natural_key: [instrument_id, stat_date, pub_date]
     source: cn_equity_bars
     access_class: input
     status: active
     aux_read: true
-    notes: PIT financial indicator events with multi-period revision support.
+    notes: PIT financial indicator events (physical report-period column stat_date maps to report_date when report_date is absent; disclosure clock stays pub_date/announced_at_utc).
 
   equity_industry_membership_1d:
     table: equity_industry_membership_1d

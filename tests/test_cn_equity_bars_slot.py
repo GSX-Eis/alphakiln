@@ -6134,3 +6134,346 @@ def test_nere3854_c7_i7_index_scale_invariance(base_mini_db: Path, base_calendar
         assert r_base.isna().tolist() == r_scaled.isna().tolist()
         np.testing.assert_allclose(r_base.dropna().to_numpy(), r_scaled.dropna().to_numpy(), rtol=1e-12, atol=1e-12)
 
+
+# ---------------------------------------------------------------------------
+# NERE-3856 (NERE-3850·Sub2): PIT indicator stat_date mapping & statement disambiguation
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("deduplicate", [True, False])
+def test_nere3856_c1_indicator_stat_date_mapping_and_report_date_precedence(base_calendar, deduplicate: bool) -> None:
+    """NERE-3856 C1: fundamental_indicator_events maps stat_date -> report_date when absent; prefers report_date when present."""
+    from slots.cn_equity_bars.aux_features import CnEquityAuxFeatures
+    from utils.slots.datasets import resolve_slot_dataset_manifest
+
+    manifest = resolve_slot_dataset_manifest("cn_equity_bars", repo_root=ROOT)
+    spec = manifest.get("fundamental_indicator_events")
+    assert spec.aux_read is True
+    assert spec.clock is not None and spec.clock.kind == "published" and spec.clock.columns == ("pub_date",)
+    assert spec.natural_key == ("instrument_id", "stat_date", "pub_date")
+
+    cutoff = pd.Timestamp("2026-01-12T07:00:00Z")
+    with duckdb.connect(config={"threads": 1}) as conn:
+        conn.execute(
+            "CREATE TABLE main.fundamental_indicator_events ("
+            "instrument_id VARCHAR, stat_date DATE, pub_date DATE, roe DOUBLE)"
+        )
+        conn.executemany(
+            "INSERT INTO main.fundamental_indicator_events VALUES (?, ?, ?, ?)",
+            [
+                ("000001.XSHE", date(2025, 9, 30), date(2025, 10, 28), 0.12),
+                ("000001.XSHE", date(2025, 12, 31), date(2026, 1, 8), 0.15),
+                # Same pub_date disclosing two distinct stat_date periods: _rev_report_date breaks tie in aux_features.
+                ("000002.XSHE", date(2025, 9, 30), date(2026, 1, 8), 0.08),
+                ("000002.XSHE", date(2025, 12, 31), date(2026, 1, 8), 0.11),
+            ],
+        )
+        reader = CnEquityAuxFeatures(conn, base_calendar)
+        out = reader.read_pit_financial_events(
+            "fundamental_indicator_events",
+            ["000001.XSHE"],
+            ["roe"],
+            as_of_utc=cutoff,
+            deduplicate=deduplicate,
+        )
+        assert list(out.columns[:4]) == ["instrument_id", "report_date", "available_at_utc", "roe"]
+        assert out["report_date"].tolist() == [pd.Timestamp("2025-09-30"), pd.Timestamp("2025-12-31")]
+        assert out["available_at_utc"].tolist() == [
+            pd.Timestamp("2025-10-28T16:00:00Z"),
+            pd.Timestamp("2026-01-08T16:00:00Z"),
+        ]
+        assert out["roe"].tolist() == pytest.approx([0.12, 0.15])
+
+        grid = base_calendar.bar_grid("1d", "2026-01-08", "2026-01-09").assign(instrument_id="000002.XSHE")
+        aux = reader.read_aux_features(grid, features=["fundamental_indicator_events.roe"])
+        assert len(aux) == 1 and aux["session_id"].iloc[0] == "2026-01-09"
+        assert aux["fundamental_indicator_events.roe"].iloc[0] == pytest.approx(0.11)
+
+    # When both report_date and stat_date exist, report_date takes precedence; missing both fails closed.
+    with duckdb.connect(config={"threads": 1}) as conn:
+        conn.execute(
+            "CREATE TABLE main.fundamental_indicator_events ("
+            "instrument_id VARCHAR, report_date DATE, stat_date DATE, pub_date DATE, roe DOUBLE)"
+        )
+        conn.execute(
+            "INSERT INTO main.fundamental_indicator_events VALUES ('000001.XSHE', DATE '2025-09-30', DATE '2024-09-30', DATE '2025-10-28', 0.19)"
+        )
+        out_both = CnEquityAuxFeatures(conn, base_calendar).read_pit_financial_events(
+            "fundamental_indicator_events", ["000001.XSHE"], ["roe"], as_of_utc=cutoff, deduplicate=deduplicate,
+        )
+        assert out_both["report_date"].tolist() == [pd.Timestamp("2025-09-30")]
+
+    with duckdb.connect(config={"threads": 1}) as conn:
+        conn.execute(
+            "CREATE TABLE main.fundamental_indicator_events (instrument_id VARCHAR, pub_date DATE, roe DOUBLE)"
+        )
+        with pytest.raises(MissingNativeFieldError) as exc_info:
+            CnEquityAuxFeatures(conn, base_calendar).read_pit_financial_events(
+                "fundamental_indicator_events", ["000001.XSHE"], ["roe"], as_of_utc=cutoff, deduplicate=deduplicate,
+            )
+        assert exc_info.value.table == "fundamental_indicator_events"
+        assert exc_info.value.field == "report_date"
+
+
+@pytest.mark.parametrize(
+    ("table", "field"),
+    [
+        ("fundamental_income_events", "net_profit"),
+        ("fundamental_balance_events", "total_assets"),
+        ("fundamental_cashflow_events", "operating_cashflow"),
+    ],
+)
+@pytest.mark.parametrize("deduplicate", [True, False])
+def test_nere3856_c2_statement_tables_never_fallback_to_stat_date(
+    base_calendar, table: str, field: str, deduplicate: bool,
+) -> None:
+    """NERE-3856 C2: income/balance/cashflow tables missing report_date fail closed even if stat_date exists."""
+    from slots.cn_equity_bars.aux_features import CnEquityAuxFeatures
+
+    with duckdb.connect(config={"threads": 1}) as conn:
+        conn.execute(
+            f"CREATE TABLE main.{table} (instrument_id VARCHAR, stat_date DATE, pub_date DATE, {field} DOUBLE)"
+        )
+        conn.execute(f"INSERT INTO main.{table} VALUES ('000001.XSHE', DATE '2025-09-30', DATE '2025-10-28', 100.0)")
+        reader = CnEquityAuxFeatures(conn, base_calendar)
+        with pytest.raises(MissingNativeFieldError) as exc_info:
+            reader.read_pit_financial_events(
+                table,
+                ["000001.XSHE"],
+                [field],
+                as_of_utc=pd.Timestamp("2026-01-12T07:00:00Z"),
+                deduplicate=deduplicate,
+            )
+        assert exc_info.value.table == table
+        assert exc_info.value.field == "report_date"
+
+
+@pytest.mark.parametrize(
+    ("table", "field"),
+    [
+        ("fundamental_income_events", "net_profit"),
+        ("fundamental_balance_events", "total_assets"),
+        ("fundamental_cashflow_events", "operating_cashflow"),
+    ],
+)
+def test_nere3856_c3_statement_scope_and_report_type_disambiguation(base_calendar, table: str, field: str) -> None:
+    """NERE-3856 C3: statement tables default to ('consolidated', 0), honor explicit variants, and fail closed on None conflicts."""
+    from slots.cn_equity_bars.aux_features import CnEquityAuxFeatures
+
+    cutoff = pd.Timestamp("2026-01-12T07:00:00Z")
+    with duckdb.connect(config={"threads": 1}) as conn:
+        conn.execute(
+            f"CREATE TABLE main.{table} ("
+            f"instrument_id VARCHAR, report_date DATE, stat_date DATE, pub_date DATE, "
+            f"statement_scope VARCHAR, report_type INTEGER, {field} DOUBLE, "
+            f"source VARCHAR DEFAULT 'synthetic', data_version VARCHAR DEFAULT 'v1')"
+        )
+        conn.executemany(
+            f"INSERT INTO main.{table} "
+            f"(instrument_id, report_date, stat_date, pub_date, statement_scope, report_type, {field}) "
+            f"VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("000001.XSHE", date(2025, 9, 30), date(2025, 9, 30), date(2025, 10, 28), "consolidated", 0, 100.0),
+                ("000001.XSHE", date(2025, 9, 30), date(2024, 9, 30), date(2025, 10, 28), "consolidated", 1, 80.0),
+                ("000001.XSHE", date(2025, 9, 30), date(2025, 9, 30), date(2025, 10, 28), "parent", 0, 60.0),
+                ("000001.XSHE", date(2025, 9, 30), date(2024, 9, 30), date(2025, 10, 28), "parent", 1, 50.0),
+            ],
+        )
+        reader = CnEquityAuxFeatures(conn, base_calendar)
+
+        for dedup in (True, False):
+            default_out = reader.read_pit_financial_events(table, ["000001.XSHE"], [field], as_of_utc=cutoff, deduplicate=dedup)
+            assert default_out[field].tolist() == pytest.approx([100.0])
+
+            parent_out = reader.read_pit_financial_events(
+                table, ["000001.XSHE"], [field], as_of_utc=cutoff, deduplicate=dedup, statement_scope="parent",
+            )
+            assert parent_out[field].tolist() == pytest.approx([60.0])
+
+            type1_out = reader.read_pit_financial_events(
+                table, ["000001.XSHE"], [field], as_of_utc=cutoff, deduplicate=dedup, report_type=1,
+            )
+            assert type1_out[field].tolist() == pytest.approx([80.0])
+
+            parent_type1 = reader.read_pit_financial_events(
+                table, ["000001.XSHE"], [field], as_of_utc=cutoff, deduplicate=dedup,
+                statement_scope="parent", report_type=1,
+            )
+            assert parent_type1[field].tolist() == pytest.approx([50.0])
+
+            with pytest.raises(ValueError, match="Ambiguous PIT revision"):
+                reader.read_pit_financial_events(
+                    table, ["000001.XSHE"], [field], as_of_utc=cutoff, deduplicate=dedup, statement_scope=None,
+                )
+            with pytest.raises(ValueError, match="Ambiguous PIT revision"):
+                reader.read_pit_financial_events(
+                    table, ["000001.XSHE"], [field], as_of_utc=cutoff, deduplicate=dedup, report_type=None,
+                )
+
+        grid = base_calendar.bar_grid("1d", "2026-01-08", "2026-01-09").assign(instrument_id="000001.XSHE")
+        aux_out = reader.read_aux_features(grid, features=[f"{table}.{field}"])
+        assert aux_out[f"{table}.{field}"].tolist() == pytest.approx([100.0, 100.0])
+
+
+@pytest.mark.parametrize("deduplicate", [True, False])
+def test_nere3856_c4_same_instant_conflict_dedup_and_valid_revisions(base_calendar, deduplicate: bool) -> None:
+    """NERE-3856 C4: same-key conflicting values fail closed in both modes; exact duplicates dedup; multi-pub_date revisions survive when deduplicate=False."""
+    from slots.cn_equity_bars.aux_features import CnEquityAuxFeatures
+
+    cutoff = pd.Timestamp("2026-01-12T07:00:00Z")
+    with duckdb.connect(config={"threads": 1}) as conn:
+        conn.execute(
+            "CREATE TABLE main.fundamental_income_events ("
+            "instrument_id VARCHAR, report_date DATE, pub_date DATE, "
+            "statement_scope VARCHAR, report_type INTEGER, net_profit DOUBLE)"
+        )
+        conn.executemany(
+            "INSERT INTO main.fundamental_income_events VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                ("000001.XSHE", date(2025, 9, 30), date(2025, 10, 28), "consolidated", 0, 100.0),
+                ("000001.XSHE", date(2025, 9, 30), date(2025, 10, 28), "consolidated", 0, 100.0),  # exact duplicate
+                ("000001.XSHE", date(2025, 9, 30), date(2026, 1, 8), "consolidated", 0, 120.0),    # legitimate revision
+            ],
+        )
+        reader = CnEquityAuxFeatures(conn, base_calendar)
+        ok_out = reader.read_pit_financial_events(
+            "fundamental_income_events", ["000001.XSHE"], ["net_profit"], as_of_utc=cutoff, deduplicate=deduplicate,
+        )
+        if deduplicate:
+            assert ok_out["net_profit"].tolist() == pytest.approx([120.0])
+        else:
+            assert ok_out["net_profit"].tolist() == pytest.approx([100.0, 120.0])
+            assert ok_out["available_at_utc"].tolist() == [
+                pd.Timestamp("2025-10-28T16:00:00Z"),
+                pd.Timestamp("2026-01-08T16:00:00Z"),
+            ]
+
+        # Same-instant conflicting value under ('consolidated', 0) must fail closed in both modes.
+        conn.execute(
+            "INSERT INTO main.fundamental_income_events VALUES ('000001.XSHE', DATE '2025-09-30', DATE '2025-10-28', 'consolidated', 0, 120.0)"
+        )
+        with pytest.raises(ValueError, match="Ambiguous PIT revision"):
+            reader.read_pit_financial_events(
+                "fundamental_income_events", ["000001.XSHE"], ["net_profit"], as_of_utc=cutoff, deduplicate=deduplicate,
+            )
+
+
+@pytest.mark.parametrize("deduplicate", [True, False])
+def test_nere3856_c5_i1_i2_i4_friday_cutoff_future_conflict_and_instrument_isolation(
+    base_calendar, deduplicate: bool,
+) -> None:
+    """NERE-3856 C5 (I1+I2+I4): Friday pub_date invisible at Friday 15:00 CST, visible next-day 00:00 CST; future conflicts never break prefix."""
+    from slots.cn_equity_bars.aux_features import CnEquityAuxFeatures
+
+    fri_close = pd.Timestamp("2026-01-09T07:00:00Z")     # Fri 15:00 CST
+    sat_open = pd.Timestamp("2026-01-09T16:00:00Z")      # Sat 00:00 CST (visible before Mon open)
+    mon_open = pd.Timestamp("2026-01-12T01:30:00Z")      # Mon 09:30 CST
+
+    with duckdb.connect(config={"threads": 1}) as conn:
+        conn.execute(
+            "CREATE TABLE main.fundamental_income_events ("
+            "instrument_id VARCHAR, report_date DATE, pub_date DATE, "
+            "statement_scope VARCHAR, report_type INTEGER, net_profit BIGINT)"
+        )
+        conn.executemany(
+            "INSERT INTO main.fundamental_income_events VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                ("000001.XSHE", date(2025, 9, 30), date(2025, 10, 28), "consolidated", 0, 100),
+                ("000001.XSHE", date(2025, 12, 31), date(2026, 1, 9), "consolidated", 0, 140),  # Friday pub_date
+            ],
+        )
+        reader = CnEquityAuxFeatures(conn, base_calendar)
+        prefix_clean = reader.read_pit_financial_events(
+            "fundamental_income_events", ["000001.XSHE"], ["net_profit"], as_of_utc=fri_close, deduplicate=deduplicate,
+        )
+        assert prefix_clean["net_profit"].tolist() == [100]
+        assert prefix_clean["net_profit"].dtype == np.dtype("int64")
+
+        for after_ts in (sat_open, mon_open):
+            vis = reader.read_pit_financial_events(
+                "fundamental_income_events", ["000001.XSHE"], ["net_profit"], as_of_utc=after_ts, deduplicate=deduplicate,
+            )
+            assert vis["net_profit"].tolist() == [100, 140]
+            assert vis["available_at_utc"].iloc[-1] == sat_open
+
+        # Inject > cutoff_utc conflicts, million-dollar revisions, unseen future NULL, future report_date conflict,
+        # and an unqueried instrument conflict (I4 isolation): <= fri_close prefix must remain byte-for-byte identical.
+        conn.executemany(
+            "INSERT INTO main.fundamental_income_events VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                ("000001.XSHE", date(2025, 12, 31), date(2026, 1, 9), "consolidated", 0, 999999),   # future same-instant conflict
+                ("000001.XSHE", date(2025, 9, 30), date(2026, 1, 12), "consolidated", 0, 1000000),  # future million revision
+                ("000001.XSHE", date(2025, 12, 31), date(2026, 1, 12), "consolidated", 0, None),    # unseen future NULL
+                ("000001.XSHE", date(2026, 3, 31), date(2026, 1, 8), "consolidated", 0, 500),       # report_date > local_day
+                ("000001.XSHE", date(2026, 3, 31), date(2026, 1, 8), "consolidated", 0, 600),       # report_date > local_day conflict
+                ("000002.XSHE", date(2025, 9, 30), date(2025, 10, 28), "consolidated", 0, 10),      # unqueried instrument conflict
+                ("000002.XSHE", date(2025, 9, 30), date(2025, 10, 28), "consolidated", 0, 20),
+            ],
+        )
+        prefix_shocked = reader.read_pit_financial_events(
+            "fundamental_income_events", ["000001.XSHE"], ["net_profit"], as_of_utc=fri_close, deduplicate=deduplicate,
+        )
+        pd.testing.assert_frame_equal(prefix_shocked, prefix_clean)
+
+        # At sat_open, the Friday conflict becomes visible and must fail closed.
+        with pytest.raises(ValueError, match="Ambiguous PIT revision"):
+            reader.read_pit_financial_events(
+                "fundamental_income_events", ["000001.XSHE"], ["net_profit"], as_of_utc=sat_open, deduplicate=deduplicate,
+            )
+
+
+@pytest.mark.parametrize(
+    ("bad_kwargs", "expected_exc"),
+    [
+        ({"statement_scope": ""}, ValueError),
+        ({"statement_scope": "   "}, ValueError),
+        ({"statement_scope": " consolidated"}, ValueError),
+        ({"statement_scope": "consolidated\x00"}, ValueError),
+        ({"statement_scope": 123}, ValueError),
+        ({"statement_scope": True}, ValueError),
+        ({"report_type": True}, ValueError),
+        ({"report_type": False}, ValueError),
+        ({"report_type": "0"}, ValueError),
+        ({"report_type": 0.5}, ValueError),
+    ],
+)
+def test_nere3856_c6_invalid_statement_filter_args_raise_value_error(
+    base_calendar, bad_kwargs: dict[str, object], expected_exc: type[Exception],
+) -> None:
+    """NERE-3856 C6: invalid statement_scope / report_type types or values fail closed with ValueError."""
+    from slots.cn_equity_bars.aux_features import CnEquityAuxFeatures
+
+    cutoff = pd.Timestamp("2026-01-12T07:00:00Z")
+    with duckdb.connect(config={"threads": 1}) as conn:
+        reader = CnEquityAuxFeatures(conn, base_calendar)
+        with pytest.raises(expected_exc):
+            reader.read_pit_financial_events(
+                "fundamental_income_events", [], ["net_profit"], as_of_utc=cutoff, **bad_kwargs,  # type: ignore[arg-type]
+            )
+
+
+@pytest.mark.parametrize("table", ["fundamental_income_events", "fundamental_indicator_events"])
+def test_nere3856_c6_minimal_table_missing_filter_columns(base_calendar, table: str) -> None:
+    """NERE-3856 C6: minimal tables without statement_scope/report_type allow defaults and fail closed on explicit non-default filters."""
+    from slots.cn_equity_bars.aux_features import CnEquityAuxFeatures
+
+    field = "net_profit" if table == "fundamental_income_events" else "roe"
+    cutoff = pd.Timestamp("2026-01-12T07:00:00Z")
+    with duckdb.connect(config={"threads": 1}) as conn:
+        conn.execute(f"CREATE TABLE main.{table} (instrument_id VARCHAR, report_date DATE, pub_date DATE, {field} DOUBLE)")
+        conn.execute(f"INSERT INTO main.{table} VALUES ('000001.XSHE', DATE '2025-09-30', DATE '2025-10-28', 42.0)")
+        reader = CnEquityAuxFeatures(conn, base_calendar)
+
+        ok = reader.read_pit_financial_events(table, ["000001.XSHE"], [field], as_of_utc=cutoff)
+        assert ok[field].tolist() == pytest.approx([42.0])
+        ok_none = reader.read_pit_financial_events(
+            table, ["000001.XSHE"], [field], as_of_utc=cutoff, statement_scope=None, report_type=None,
+        )
+        assert ok_none[field].tolist() == pytest.approx([42.0])
+
+        with pytest.raises(MissingNativeFieldError) as exc_scope:
+            reader.read_pit_financial_events(table, ["000001.XSHE"], [field], as_of_utc=cutoff, statement_scope="parent")
+        assert exc_scope.value.field == "statement_scope"
+
+        with pytest.raises(MissingNativeFieldError) as exc_type:
+            reader.read_pit_financial_events(table, ["000001.XSHE"], [field], as_of_utc=cutoff, report_type=1)
+        assert exc_type.value.field == "report_type"
+

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from math import isfinite
 from pathlib import Path
@@ -24,6 +24,39 @@ from .native_schema import BAR_KEYS, MissingNativeFieldError, PROVIDER_KIND, TIM
 
 _RESERVED = frozenset({*BAR_KEYS, 'available_at_utc'})
 _INDEX_RESERVED = frozenset({*_RESERVED, 'index_id'})
+_REPORT_DATE_FALLBACK_TABLES: dict[tuple[str, str], str] = {
+    ('main', 'fundamental_indicator_events'): 'stat_date',
+}
+_STATEMENT_FILTER_TABLES: frozenset[tuple[str, str]] = frozenset({
+    ('main', 'fundamental_income_events'),
+    ('main', 'fundamental_balance_events'),
+    ('main', 'fundamental_cashflow_events'),
+})
+_DEFAULT_STATEMENT_SCOPE = 'consolidated'
+_DEFAULT_REPORT_TYPE = 0
+
+
+def _validate_statement_filters(statement_scope: str | None, report_type: int | None) -> None:
+    if statement_scope is not None:
+        if (
+            not isinstance(statement_scope, str)
+            or not statement_scope
+            or statement_scope != statement_scope.strip()
+            or '\x00' in statement_scope
+        ):
+            raise ValueError(f'Invalid statement_scope: {statement_scope!r}')
+    if report_type is not None:
+        if isinstance(report_type, bool) or not isinstance(report_type, int):
+            raise ValueError(f'Invalid report_type: {report_type!r}')
+
+
+def _resolve_report_date_col(schema: str, rel: str, cols: dict[str, str]) -> str | None:
+    if 'report_date' in cols:
+        return 'report_date'
+    fallback = _REPORT_DATE_FALLBACK_TABLES.get((schema, rel))
+    if fallback is not None and fallback in cols:
+        return fallback
+    return None
 
 
 def _parse_utc_timestamps(series: pd.Series) -> pd.Series:
@@ -109,26 +142,75 @@ class CnEquityAuxFeatures:
             return clock
         raise MissingNativeFieldError(field, table=table, reason='table_not_aux_readable')
 
-    def _read_events(self, table: str, clock: DatasetClock, instruments: Sequence[str], fields: dict[str, str], *, cutoff_utc: pd.Timestamp, extra_cols: Sequence[str] = ()) -> tuple[pd.DataFrame, list[str]]:
+    def _read_events(
+        self,
+        table: str,
+        clock: DatasetClock,
+        instruments: Sequence[str],
+        fields: dict[str, str],
+        *,
+        cutoff_utc: pd.Timestamp,
+        extra_cols: Sequence[str] = (),
+        statement_scope: str | None = _DEFAULT_STATEMENT_SCOPE,
+        report_type: int | None = _DEFAULT_REPORT_TYPE,
+    ) -> tuple[pd.DataFrame, list[str]]:
+        _validate_statement_filters(statement_scope, report_type)
         schema, rel = validate_qualified_table(table)
         cols = dict(self.connection.execute('SELECT column_name, data_type FROM information_schema.columns WHERE table_schema=? AND table_name=? ORDER BY ordinal_position', [schema, rel]).fetchall())
         if not cols:
             raise MissingNativeFieldError(next(iter(fields.values())), table=table, reason='table_missing')
         key_col, clock_col = next((c for c in clock.instrument if c in cols), None), clock.columns[0]
-        missing = [c for c in (*fields.values(), *extra_cols) if c not in cols]
+        report_date_col = _resolve_report_date_col(schema, rel, cols)
+        missing = [c for c in fields.values() if c not in cols]
+        extra_pairs: list[tuple[str, str]] = []
+        for c in dict.fromkeys(extra_cols):
+            phys = report_date_col if c == 'report_date' else (c if c in cols else None)
+            if phys is None:
+                missing.append(c)
+            elif c not in fields:
+                extra_pairs.append((phys, c))
         if key_col is None or clock_col not in cols or missing:
-            raise MissingNativeFieldError(missing[0] if missing else clock_col, table=table, reason='columns_missing')
-        rev_cols = [c for c in ('report_date', 'pub_date', 'announced_at_utc', 'data_version', 'source') if c in cols]
-        rev_aliases = [f'_rev_{c}' for c in rev_cols]
-        extras = [c for c in dict.fromkeys(extra_cols) if c not in fields]
+            miss = missing[0] if missing else (clock_col if clock_col not in cols else (clock.instrument[0] if clock.instrument else 'instrument_id'))
+            raise MissingNativeFieldError(miss, table=table, reason='columns_missing')
+
+        where_clauses = [f'{validate_sql_identifier(key_col)} IN (SELECT unnest(?))']
+        params: list[object] = [sorted(set(instruments))]
+        is_statement_table = (schema, rel) in _STATEMENT_FILTER_TABLES
+        for col_name, val, default_val in (
+            ('statement_scope', statement_scope, _DEFAULT_STATEMENT_SCOPE),
+            ('report_type', report_type, _DEFAULT_REPORT_TYPE),
+        ):
+            if val is None:
+                continue
+            if is_statement_table and col_name in cols:
+                where_clauses.append(f'{validate_sql_identifier(col_name)} = ?')
+                params.append(val)
+            elif val != default_val:
+                raise MissingNativeFieldError(col_name, table=table, reason='columns_missing')
+
+        if clock.kind == 'published' and 'announced_at_utc' not in cols and cols[clock_col].strip().upper() == 'DATE':
+            max_pub_date = cutoff_utc.tz_convert(TIMEZONE).date() - timedelta(days=1)
+            where_clauses.append(f'{validate_sql_identifier(clock_col)} <= ?')
+            params.append(max_pub_date)
+
+        rev_pairs: list[tuple[str, str]] = []
+        if report_date_col is not None:
+            rev_pairs.append((report_date_col, '_rev_report_date'))
+        for c in ('pub_date', 'announced_at_utc', 'data_version', 'source'):
+            if c in cols:
+                rev_pairs.append((c, f'_rev_{c}'))
+        rev_aliases = [alias for _, alias in rev_pairs]
         sel = [
             f'{validate_sql_identifier(key_col)} AS instrument_id',
             f'{validate_sql_identifier(clock_col)} AS _clock_val',
-            *(f'{validate_sql_identifier(c)} AS {validate_sql_identifier(c)}' for c in extras),
-            *(f'{validate_sql_identifier(c)} AS {validate_sql_identifier(a)}' for c, a in zip(rev_cols, rev_aliases)),
+            *(f'{validate_sql_identifier(phys)} AS {validate_sql_identifier(alias)}' for phys, alias in extra_pairs),
+            *(f'{validate_sql_identifier(phys)} AS {validate_sql_identifier(alias)}' for phys, alias in rev_pairs),
             *(f'{validate_sql_identifier(s)} AS {validate_sql_identifier(a)}' for a, s in fields.items()),
         ]
-        rows = self.connection.execute(f'SELECT {", ".join(sel)} FROM {validate_sql_identifier(schema)}.{validate_sql_identifier(rel)} WHERE {validate_sql_identifier(key_col)} IN (SELECT unnest(?))', [sorted(set(instruments))]).fetchdf()
+        rows = self.connection.execute(
+            f'SELECT {", ".join(sel)} FROM {validate_sql_identifier(schema)}.{validate_sql_identifier(rel)} WHERE {" AND ".join(where_clauses)}',
+            params,
+        ).fetchdf()
         if rows.empty:
             rows['available_at_utc'] = pd.DatetimeIndex([], tz='UTC')
             return rows, rev_aliases
@@ -183,20 +265,46 @@ class CnEquityAuxFeatures:
         return combined.loc[combined['available_at_utc'].notna()].drop(columns=acols).sort_values(['instrument_id', 'timestamp_utc'], kind='mergesort', ignore_index=True).reindex(columns=[*BAR_KEYS, 'available_at_utc', *req])
 
     @trusted_framework_db_read()
-    def read_pit_financial_events(self, table: str, instruments: Sequence[str], fields: Sequence[str], *, as_of_utc: datetime | pd.Timestamp, report_date_start: date | None = None, report_date_end: date | None = None, deduplicate: bool = True) -> pd.DataFrame:
+    def read_pit_financial_events(
+        self,
+        table: str,
+        instruments: Sequence[str],
+        fields: Sequence[str],
+        *,
+        as_of_utc: datetime | pd.Timestamp,
+        report_date_start: date | None = None,
+        report_date_end: date | None = None,
+        deduplicate: bool = True,
+        statement_scope: str | None = _DEFAULT_STATEMENT_SCOPE,
+        report_type: int | None = _DEFAULT_REPORT_TYPE,
+    ) -> pd.DataFrame:
         """Read PIT financial events up to ``as_of_utc`` (deduplicated snapshot or full revision history)."""
+        if isinstance(fields, (str, bytes)):
+            raise ValueError('fields must be a sequence of field names')
         req = list(dict.fromkeys(fields))
         if not req:
             raise ValueError('fields must be non-empty')
+        _validate_statement_filters(statement_scope, report_type)
         clock, cutoff = self._resolve_clock(table, req[0]), pd.Timestamp(as_of_utc)
         if cutoff.tzinfo is None:
             raise ValueError('as_of_utc must be timezone-aware UTC')
         cutoff_utc, out_cols = cutoff.tz_convert('UTC'), ['instrument_id', 'report_date', 'available_at_utc', *req]
         if not instruments:
             return pd.DataFrame(columns=out_cols)
-        events, rev_cols = self._read_events(table, clock, instruments, {f: f for f in req}, cutoff_utc=cutoff_utc, extra_cols=('report_date',))
+        events, rev_cols = self._read_events(
+            table,
+            clock,
+            instruments,
+            {f: f for f in req},
+            cutoff_utc=cutoff_utc,
+            extra_cols=('report_date',),
+            statement_scope=statement_scope,
+            report_type=report_type,
+        )
+        pit_rev_cols = [c for c in rev_cols if c != '_rev_report_date']
+        events = events.drop(columns=['_clock_val', '_rev_report_date'], errors='ignore')
         if deduplicate:
-            res, keep = restore_pit_report_history(events, as_of_utc=cutoff_utc, revision_columns=rev_cols, timezone=TIMEZONE), out_cols
+            res, keep = restore_pit_report_history(events, as_of_utc=cutoff_utc, revision_columns=pit_rev_cols, timezone=TIMEZONE), out_cols
         elif events.empty:
             return pd.DataFrame(columns=out_cols)
         else:
@@ -204,18 +312,24 @@ class CnEquityAuxFeatures:
             avail, rep = pd.to_datetime(events['available_at_utc'], utc=True, errors='coerce'), pd.to_datetime(events['report_date'], errors='coerce').dt.normalize()
             res = events.loc[avail.notna() & (avail <= cutoff_utc) & rep.notna() & (rep <= local_day)].copy()
             res['available_at_utc'], res['report_date'] = avail.loc[res.index].astype('datetime64[ns, UTC]'), rep.loc[res.index]
-            for rc in rev_cols:
+            res = deduplicate_pit_revisions(
+                res,
+                key_columns=('instrument_id', 'report_date', 'available_at_utc', *pit_rev_cols),
+                available_col='available_at_utc',
+                revision_columns=pit_rev_cols,
+            )
+            for rc in pit_rev_cols:
                 pub_name = rc.removeprefix('_rev_')
                 if pub_name not in res.columns and rc in res.columns:
                     res[pub_name] = res[rc]
-            keep = [*out_cols, *(c.removeprefix('_rev_') for c in rev_cols if c.removeprefix('_rev_') not in out_cols and c.removeprefix('_rev_') in res.columns)]
+            keep = [*out_cols, *(c.removeprefix('_rev_') for c in pit_rev_cols if c.removeprefix('_rev_') not in out_cols and c.removeprefix('_rev_') in res.columns)]
         if res.empty:
             return pd.DataFrame(columns=out_cols)
         if report_date_start is not None:
             res = res.loc[res['report_date'] >= pd.Timestamp(report_date_start)]
         if report_date_end is not None:
             res = res.loc[res['report_date'] <= pd.Timestamp(report_date_end)]
-        sort_rev = [c.removeprefix('_rev_') for c in rev_cols if c.removeprefix('_rev_') in keep]
+        sort_rev = [c.removeprefix('_rev_') for c in pit_rev_cols if c.removeprefix('_rev_') in keep]
         return res[keep].sort_values(['instrument_id', 'report_date', 'available_at_utc', *sort_rev], kind='mergesort', ignore_index=True)
 
     @trusted_framework_db_read()
