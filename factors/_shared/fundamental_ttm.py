@@ -60,10 +60,22 @@ def _is_utc_tz(tz: object) -> bool:
     )
 
 
-def _ensure_available(events: pd.DataFrame, *, available_col: str, pub_col: str, announced_col: str, timezone: str) -> pd.DataFrame:
+def _ensure_available(
+    events: pd.DataFrame,
+    *,
+    available_col: str,
+    pub_col: str,
+    announced_col: str,
+    timezone: str,
+    parse_mixed: bool = False,
+) -> pd.DataFrame:
     out = events.copy()
     if available_col in out.columns:
-        out[available_col] = _parse_utc_series(out[available_col])
+        out[available_col] = (
+            _parse_utc_series(out[available_col])
+            if parse_mixed
+            else pd.to_datetime(out[available_col], utc=True, errors='coerce').astype('datetime64[ns, UTC]')
+        )
         return out
     if pub_col not in out.columns:
         raise ValueError(f'events must contain {available_col!r} or {pub_col!r}')
@@ -163,10 +175,10 @@ def _eval_period_operation(valid_values: dict[_PeriodKey, float], latest: _Perio
 
 
 class _PitScanState:
-    """Per-instrument O(P) incremental state with O(1) ordered advance/rollback and local neighbor refresh."""
+    """Per-instrument O(P) incremental state with O(1) scalar frontier and lazy max-heap fallback on NaN rollback."""
 
     __slots__ = (
-        'operation', 'valid_values', 'latest_rev', 'max_stack', 'fallback_heap', 'in_frontier',
+        'operation', 'valid_values', 'latest_rev', 'latest', 'latest_dirty', 'max_heap', 'in_heap',
         'sq_cache', 'yoy_cache', 'ttm_cache',
     )
 
@@ -174,9 +186,10 @@ class _PitScanState:
         self.operation = operation
         self.valid_values: dict[_PeriodKey, float] = {}
         self.latest_rev: dict[_PeriodKey, tuple[tuple[object, ...], float]] = {}
-        self.max_stack: list[_PeriodKey] = []
-        self.fallback_heap: list[_PeriodKey] = []
-        self.in_frontier: set[_PeriodKey] = set()
+        self.latest: _PeriodKey | None = None
+        self.latest_dirty: bool = False
+        self.max_heap: list[_PeriodKey] | None = None
+        self.in_heap: set[_PeriodKey] = set()
         self.sq_cache: dict[_PeriodKey, float] = {}
         self.yoy_cache: dict[_PeriodKey, float] = {}
         self.ttm_cache: dict[_PeriodKey, float] = {}
@@ -229,47 +242,50 @@ class _PitScanState:
         self.latest_rev[period] = (rev_key, val)
         if math.isfinite(val):
             self.valid_values[period] = val
-            if period not in self.in_frontier:
-                self.in_frontier.add(period)
-                if not self.max_stack or period > self.max_stack[-1]:
-                    self.max_stack.append(period)
-                else:
-                    heapq.heappush(self.fallback_heap, (-period[0], -period[1], -period[2]))
+            if not self.latest_dirty and (self.latest is None or period > self.latest):
+                self.latest = period
+            if self.max_heap is not None and period not in self.in_heap:
+                self.in_heap.add(period)
+                heapq.heappush(self.max_heap, (-period[0], -period[1], -period[2]))
         else:
             self.valid_values.pop(period, None)
+            if period == self.latest:
+                self.latest = None
+                self.latest_dirty = True
         if self.operation in ('single_quarter', 'yoy'):
             self._refresh_sq_and_yoy(period)
         elif self.operation == 'ttm':
             self._refresh_ttm(period)
 
     def current_value(self) -> float:
-        while self.max_stack and self.max_stack[-1] not in self.valid_values:
-            self.in_frontier.discard(self.max_stack.pop())
-        while self.fallback_heap:
-            ny, nm, nd = self.fallback_heap[0]
-            cand = (-ny, -nm, -nd)
-            if cand in self.valid_values:
-                break
-            heapq.heappop(self.fallback_heap)
-            self.in_frontier.discard(cand)
-        if self.max_stack and self.fallback_heap:
-            ny, nm, nd = self.fallback_heap[0]
-            cand_h = (-ny, -nm, -nd)
-            latest = self.max_stack[-1] if self.max_stack[-1] >= cand_h else cand_h
-        elif self.max_stack:
-            latest = self.max_stack[-1]
-        elif self.fallback_heap:
-            ny, nm, nd = self.fallback_heap[0]
-            latest = (-ny, -nm, -nd)
-        else:
+        if self.latest_dirty:
+            if not self.valid_values:
+                self.latest = None
+                self.max_heap = None
+                self.in_heap.clear()
+            else:
+                if self.max_heap is None:
+                    self.max_heap = [(-y, -m, -d) for y, m, d in self.valid_values]
+                    heapq.heapify(self.max_heap)
+                    self.in_heap = set(self.valid_values)
+                while self.max_heap:
+                    ny, nm, nd = self.max_heap[0]
+                    cand = (-ny, -nm, -nd)
+                    if cand in self.valid_values:
+                        self.latest = cand
+                        break
+                    heapq.heappop(self.max_heap)
+                    self.in_heap.discard(cand)
+            self.latest_dirty = False
+        if self.latest is None:
             return math.nan
         if self.operation == 'cumulative':
-            return self.valid_values[latest]
+            return self.valid_values[self.latest]
         if self.operation == 'single_quarter':
-            return self.sq_cache.get(latest, math.nan)
+            return self.sq_cache.get(self.latest, math.nan)
         if self.operation == 'yoy':
-            return self.yoy_cache.get(latest, math.nan)
-        return self.ttm_cache.get(latest, math.nan)
+            return self.yoy_cache.get(self.latest, math.nan)
+        return self.ttm_cache.get(self.latest, math.nan)
 
 
 def _events_are_ordered(eff_ns: np.ndarray, avail_ns: np.ndarray, rev_cols: list[list[object]]) -> bool:
@@ -331,7 +347,9 @@ def scan(
     if report_col not in events.columns:
         raise ValueError(f'events must contain {report_col!r}')
 
-    prep = _ensure_available(events, available_col=available_col, pub_col=pub_col, announced_col=announced_col, timezone=timezone)
+    prep = _ensure_available(
+        events, available_col=available_col, pub_col=pub_col, announced_col=announced_col, timezone=timezone, parse_mixed=True,
+    )
     avail = prep[available_col]
     report_dt = _parse_report_dates(prep[report_col])
     valid_pos = np.flatnonzero((avail.notna() & report_dt.notna()).to_numpy())
@@ -442,7 +460,9 @@ def scan_reference_as_of(
         return math.nan
     if report_col not in events.columns:
         raise ValueError(f'events must contain {report_col!r}')
-    prep = _ensure_available(events, available_col=available_col, pub_col=pub_col, announced_col=announced_col, timezone=timezone)
+    prep = _ensure_available(
+        events, available_col=available_col, pub_col=pub_col, announced_col=announced_col, timezone=timezone, parse_mixed=True,
+    )
     present_rev = [c for c in dict.fromkeys(revision_columns) if c in prep.columns and c not in (report_col, available_col, value_col)]
     internal_key = '__pit_scan_key__'
     slim = prep[[report_col, available_col, *present_rev, value_col]].reset_index(drop=True)

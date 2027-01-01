@@ -123,6 +123,23 @@ def test_c1_i1_mixed_date_formats_preserve_visible_prefix(mixed_col: str) -> Non
     assert scan_reference_as_of(events, as_of_utc=cutoff[0], value_col='metric', operation='cumulative') == 10.0
 
 
+def test_r1_mixed_clock_retains_legacy_entry_points() -> None:
+    from factors._shared.fundamental_ttm import compute_pit_ttm_as_of
+
+    events = pd.DataFrame(
+        {
+            'instrument_id': ['SYNTH_A', 'SYNTH_A'],
+            'report_date': [date(2025, 6, 30), date(2025, 3, 31)],
+            'available_at_utc': ['2025-07-01T00:00:00Z', '2025-04-01 00:00:00+00:00'],
+            'metric': [99.0, 10.0],
+        }
+    )
+    cutoff = pd.Timestamp('2025-05-01T00:00:00Z')
+    kwargs = dict(value_col='metric', instruments=['SYNTH_A'], period_kind='point')
+    assert compute_pit_ttm_as_of(events, as_of_utc=cutoff, **kwargs).isna().all()
+    assert compute_pit_ttm_panel(events, dates=[cutoff], **kwargs).isna().to_numpy().all()
+
+
 # ---------------------------------------------------------------------------
 # C2: I1 Older-Period Revision Local Refresh (Q2 2025 / FY 2024 / Q3 2024 / Q2 2024)
 # ---------------------------------------------------------------------------
@@ -536,14 +553,92 @@ def test_c6_ordered_input_skips_event_sort_and_uses_linear_period_frontier(monke
     monkeypatch.setattr(pd.DataFrame, 'sort_values', reject_sort)
     assert scan(events, cutoffs, 'metric', 'cumulative').tolist() == [1.0, 2.0, 3.0]
 
-    # Increasing periods must stay strictly on the O(1) monotone stack (zero heap operations).
+    # Increasing periods stay strictly on the O(1) scalar frontier (zero heap initialization).
     state = _PitScanState('cumulative')
     for idx in range(512):
         y, q = divmod(idx, 4)
         m, d = ((3, 31), (6, 30), (9, 30), (12, 31))[q]
         state.apply((2000 + y, m, d), (idx,), float(idx + 1))
-    assert not state.fallback_heap and len(state.max_stack) == 512
+    assert state.max_heap is None and not state.latest_dirty
     assert state.current_value() == 512.0
-    # Rolling back latest to NaN pops in O(1) amortized.
+    # Rolling back latest to NaN lazily initializes max_heap and falls back accurately.
     state.apply((2000 + 511 // 4, 12, 31), (9999,), float('nan'))
     assert state.current_value() == 511.0
+    assert state.max_heap is not None and not state.latest_dirty
+    # Clearing all valid periods resets back to the zero-heap fast path.
+    st_clear = _PitScanState('cumulative')
+    st_clear.apply((2025, 3, 31), (1,), 10.0)
+    st_clear.apply((2025, 3, 31), (2,), float('nan'))
+    assert np.isnan(st_clear.current_value()) and st_clear.max_heap is None and not st_clear.in_heap
+    st_clear.apply((2025, 6, 30), (3,), 20.0)
+    assert st_clear.current_value() == 20.0 and st_clear.max_heap is None
+
+
+def test_c6_ordered_publications_with_late_periods(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    from factors._shared import fundamental_ttm as mod
+
+    events = pd.DataFrame(
+        {
+            'report_date': ['2025-09-30', '2025-06-30', '2024-12-31', '2024-09-30'],
+            'available_at_utc': pd.to_datetime(
+                [
+                    '2025-10-28T16:00Z',
+                    '2025-11-10T16:00Z',
+                    '2025-11-20T16:00Z',
+                    '2025-12-01T16:00Z',
+                ]
+            ),
+            'metric': [60.0, 35.0, 80.0, 50.0],
+        }
+    )
+    cutoffs = pd.to_datetime(
+        [
+            '2025-11-01T07:00Z',
+            '2025-11-11T07:00Z',
+            '2025-11-21T07:00Z',
+            '2025-12-02T07:00Z',
+        ]
+    )
+    push = Mock(wraps=mod.heapq.heappush)
+    monkeypatch.setattr(mod.heapq, 'heappush', push)
+    assert scan(events, cutoffs, 'metric', 'cumulative').tolist() == [60.0] * 4
+    push.assert_not_called()
+
+
+@pytest.mark.parametrize('operation', _OPERATIONS)
+def test_c6_same_cutoff_latest_nan_followed_by_older_period_and_multi_fallback(operation: str) -> None:
+    # Exercises latest_dirty boundary:
+    # - t1: latest Q3 2025 revised to NaN, followed at the SAME cutoff by older Q1 2025 arrival (must resolve to Q2 2025, not Q1 2025).
+    # - t2: Q2 2025 also revised to NaN (falls back to Q1 2025).
+    # - t3: Q1 2025 revised to NaN (falls back to FY 2024).
+    # - t4: FY 2025 arrives cleanly after multi-step fallback.
+    rows = [
+        ('000001.XSHE', date(2024, 3, 31), _utc(2024, 4, 25, 16, 0), 'v1', 10.0),
+        ('000001.XSHE', date(2024, 6, 30), _utc(2024, 8, 25, 16, 0), 'v1', 25.0),
+        ('000001.XSHE', date(2024, 9, 30), _utc(2024, 10, 25, 16, 0), 'v1', 45.0),
+        ('000001.XSHE', date(2024, 12, 31), _utc(2025, 4, 25, 16, 0), 'v1', 70.0),
+        ('000001.XSHE', date(2025, 6, 30), _utc(2025, 8, 28, 16, 0), 'v1', 30.0),
+        ('000001.XSHE', date(2025, 9, 30), _utc(2025, 10, 28, 16, 0), 'v1', 60.0),
+        # Same cutoff t1: Q3 2025 -> NaN followed by older Q1 2025 arriving valid
+        ('000001.XSHE', date(2025, 9, 30), _utc(2025, 11, 10, 16, 0), 'v2', np.nan),
+        ('000001.XSHE', date(2025, 3, 31), _utc(2025, 11, 10, 16, 0), 'v1', 12.0),
+        # t2: Q2 2025 -> NaN (latest falls back to Q1 2025)
+        ('000001.XSHE', date(2025, 6, 30), _utc(2025, 11, 20, 16, 0), 'v2', np.nan),
+        # t3: Q1 2025 -> NaN (latest falls back to FY 2024)
+        ('000001.XSHE', date(2025, 3, 31), _utc(2025, 12, 1, 16, 0), 'v2', np.nan),
+        # t4: FY 2025 arrives cleanly
+        ('000001.XSHE', date(2025, 12, 31), _utc(2026, 4, 25, 16, 0), 'v1', 90.0),
+    ]
+    events = pd.DataFrame(rows, columns=['instrument_id', 'report_date', 'available_at_utc', 'data_version', 'net_profit'])
+    cutoffs = [
+        _utc(2025, 11, 1, 7, 0),
+        _utc(2025, 11, 11, 7, 0),
+        _utc(2025, 11, 21, 7, 0),
+        _utc(2025, 12, 2, 7, 0),
+        _utc(2026, 4, 26, 7, 0),
+    ]
+    got = _assert_matches_reference(events, cutoffs, value_col='net_profit', operation=operation)
+    if operation == 'cumulative':
+        assert got.to_list() == pytest.approx([60.0, 30.0, 12.0, 70.0, 90.0])
