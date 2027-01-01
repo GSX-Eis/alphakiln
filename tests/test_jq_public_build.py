@@ -257,10 +257,34 @@ def test_bundle_isolates_module_lambda_bindings_and_preserves_shadows(tmp_path, 
     [
         ('if True:\n    transform = lambda values: values\n',
          'unsupported_module_binding_in_control_flow'),
+        ('if True:\n    a, *b = (0, 1, 2)\n',
+         'unsupported_module_binding_in_control_flow: a \\(If\\)'),
+        ('if True:\n    del missing_var\n',
+         'unsupported_module_binding_in_control_flow: missing_var \\(If\\)'),
+        ('for item in range(2):\n    pass\n',
+         'unsupported_module_binding_in_control_flow: item \\(For\\)'),
+        ('for head, *tail in [(1, 2, 3)]:\n    pass\n',
+         'unsupported_module_binding_in_control_flow: head \\(For\\)'),
+        ('with ctx() as handle:\n    pass\n',
+         'unsupported_module_binding_in_control_flow: handle \\(With\\)'),
+        ('try:\n    pass\nexcept Exception as err:\n    pass\n',
+         'unsupported_module_binding_in_control_flow: err \\(Try\\)'),
         ('offset = 10\nclass Factor:\n    offset = offset\n',
          'unsupported_class_binding_for_namespace_isolation'),
         ('offset = 10\nclass Factor:\n    value = offset\n    offset = 20\n',
          'unsupported_class_binding_for_namespace_isolation'),
+        ('offset = 10\nclass Factor:\n    offset += 1\n',
+         'unsupported_class_binding_for_namespace_isolation: offset'),
+        ('offset = 10\nclass Factor:\n    del offset\n',
+         'unsupported_class_binding_for_namespace_isolation: offset'),
+        ('offset = 10\nclass Factor:\n    a, *offset = (1, 2, 3)\n',
+         'unsupported_class_binding_for_namespace_isolation: offset'),
+        ('offset = 10\nclass Factor:\n    val = (offset := 2)\n',
+         'unsupported_class_binding_for_namespace_isolation: offset'),
+        ('def helper():\n    return 1\nclass Factor:\n    ref = helper\n    def helper(self):\n        return 2\n',
+         'unsupported_class_binding_for_namespace_isolation: helper'),
+        ('class Helper:\n    VAL = 2\nclass Factor:\n    ref = Helper\n    class Helper:\n        VAL = 5\n',
+         'unsupported_class_binding_for_namespace_isolation: Helper'),
         ('EXPRESSION_CODE = "a"\nclass Factor:\n    EXPRESSION_CODE = EXPRESSION_CODE\n',
          'unsupported_class_binding_for_namespace_isolation'),
         ('EXPRESSION_CODE = "a"\nclass Factor:\n    value = EXPRESSION_CODE\n    EXPRESSION_CODE = "b"\n',
@@ -395,6 +419,350 @@ def calculate():
     exec(first + '\n' + second, namespace)
     assert namespace['First_calculate']() == ([10, 11, 12], [[0, 1], [1, 2]], {0: 10, 1: 11}, {10, 11}, 1, 10)
     assert namespace['Second_calculate']()[-1] == 100
+
+
+def test_namespace_isolation_augassign_delete_starred_and_module_bindings():
+    """NERE-3890 (#20/#30 +同源, I5): isolate AugAssign, Delete, Starred, AnnAssign, NamedExpr, and global writes."""
+    from targets.jq_cloud._build.ast_rewriter import rename_top_level_functions
+
+    # Spec-First #1: AugAssign + Starred + Delete multi-factor isolation.
+    left_src = (
+        'x = 1\n'
+        'x += 2\n'
+        'a, *b = (0, x)\n'
+        'del x\n'
+        'def read():\n'
+        '    return b[0]\n'
+    )
+    right_src = (
+        'a, *b = (0, 5)\n'
+        'def read():\n'
+        '    return b[0]\n'
+    )
+    ns: dict = {}
+    exec(
+        rename_top_level_functions(left_src, 'First')
+        + '\n'
+        + rename_top_level_functions(right_src, 'Second'),
+        ns,
+    )
+    assert (ns['First_read'](), ns['Second_read']()) == (3, 5)
+    assert 'First_x' not in ns
+    assert 'x' not in ns and 'b' not in ns
+
+    # Attribute/subscript AugAssign & Delete, annotation-only AnnAssign, NamedExpr, and global-only writes.
+    def make_rich(seed: int, delta: int) -> str:
+        return f'''state: int
+class Box:
+    val = {seed}
+box = Box()
+idx = 0
+arr = [{seed}, 99]
+box.val += {delta}
+arr[idx] += {delta}
+ext_sink[idx] += {delta}
+total = (walrus := {seed}) + walrus
+last_seen = [captured := i + {seed} for i in range(2)]
+
+def init_cache():
+    global cache, EXT_SHARED
+    cache = {seed} + EXT_SHARED
+    return cache
+
+def read_all():
+    global state
+    state = box.val + arr[idx] + total + captured + init_cache()
+    return (box.val, arr[idx], total, captured, state)
+'''
+
+    left_rich = make_rich(2, 3)
+    right_rich = make_rich(10, 5)
+
+    def run_single(src: str):
+        local_ns = {'ext_sink': [0], 'EXT_SHARED': 100}
+        exec(src, local_ns)
+        return local_ns['read_all'](), local_ns['ext_sink'][0]
+
+    expected_left, expected_ext_left = run_single(left_rich)
+    expected_right, expected_ext_right = run_single(right_rich)
+
+    merged_ns = {'ext_sink': [0], 'EXT_SHARED': 100}
+    exec(
+        rename_top_level_functions(left_rich, 'First')
+        + '\n'
+        + rename_top_level_functions(right_rich, 'Second'),
+        merged_ns,
+    )
+    assert merged_ns['First_read_all']() == expected_left
+    assert merged_ns['Second_read_all']() == expected_right
+    assert merged_ns['ext_sink'][0] == expected_ext_left + expected_ext_right
+    assert 'state' not in merged_ns and 'cache' not in merged_ns and 'walrus' not in merged_ns
+
+
+def test_namespace_isolation_internal_classes_and_control_flow_delete(tmp_path, monkeypatch):
+    """NERE-3890 (Spec-First #2, I5): isolate duplicate internal Helper classes and control-flow del."""
+    from targets.jq_cloud._build.ast_rewriter import rename_top_level_functions
+
+    # Spec-First #2a: duplicate internal class Helper + control-flow del x.
+    def make_helper_src(const_val: int) -> str:
+        return f'''x = {const_val}
+if True:
+    del x
+
+def tag(cls):
+    cls.TAG = {const_val}
+    return cls
+
+@tag
+class Helper:
+    VALUE = {const_val}
+
+class SubHelper(Helper):
+    pass
+
+def read():
+    return (SubHelper.VALUE, SubHelper.TAG)
+'''
+
+    ns: dict = {}
+    exec(
+        rename_top_level_functions(make_helper_src(2), 'First')
+        + '\n'
+        + rename_top_level_functions(make_helper_src(5), 'Second'),
+        ns,
+    )
+    assert (ns['First_read'](), ns['Second_read']()) == ((2, 2), (5, 5))
+    assert 'First_x' not in ns and 'Second_x' not in ns
+    assert 'Helper' not in ns
+
+    # End-to-end JoinQuant bundle parity with two factors defining identical internal Helper + AugAssign + Starred + if del.
+    source_a = tmp_path / 'factor_a.py'
+    source_b = tmp_path / 'factor_b.py'
+    for path, cls_name, const_val in ((source_a, 'FactorAlpha', 2), (source_b, 'FactorBeta', 5)):
+        path.write_text(
+            f'''from utils.factor_base import FactorBase
+bump = 1
+bump += {const_val}
+head, *tail = (0, bump)
+if True:
+    del bump
+
+class Helper:
+    OFFSET = {const_val}
+
+class {cls_name}(FactorBase):
+    FACTOR_CONTRACT = {{"lookback_sessions": 2, "required_fields": ("close",)}}
+    def calculate_factor(self, data):
+        return data.pivot(index="date", columns="code", values="close") + Helper.OFFSET + tail[0]
+''',
+            encoding='utf-8',
+        )
+
+    frame = pd.DataFrame({
+        'date': pd.date_range('2020-01-02', periods=2),
+        'code': ['DEMO.A'] * 2,
+        'close': [10.0, 11.0],
+    })
+    out = tmp_path / 'bundle.py'
+    assert builder.build_jq_strategy_main([
+        '--public', '--factor-files', str(source_a), str(source_b),
+        '--single-file', '--out', str(out),
+    ]) == 0
+    spec = importlib.util.spec_from_file_location('helper_bundle', out)
+    module = importlib.util.module_from_spec(spec)
+    import sys
+    for name in ('factor_base', 'utils.factor_base', 'jq_adapter', 'utils.jq_adapter'):
+        monkeypatch.setitem(sys.modules, name, sys.modules.get(name))
+    spec.loader.exec_module(module)
+    alpha_val = float(module.FactorAlpha.calculate_factor(None, frame).iloc[-1, 0])
+    beta_val = float(module.FactorBeta.calculate_factor(None, frame).iloc[-1, 0])
+    assert (alpha_val, beta_val) == (11.0 + 2 + 3, 11.0 + 5 + 6)
+    bundle_text = out.read_text(encoding='utf-8')
+    assert 'class _ak_cls_FactorAlpha_Helper' in bundle_text
+    assert 'class _ak_cls_FactorBeta_Helper' in bundle_text
+    assert 'class FactorAlpha(' in bundle_text and 'class FactorBeta(' in bundle_text
+
+
+@pytest.mark.parametrize(
+    ('case_id', 'src_a', 'src_b', 'entry_names'),
+    [
+        (
+            'internal_cls_vs_public_first_helper',
+            'class Helper: VAL = 2\nclass First(FactorBase):\n{c}    def calculate_factor(self, data): return Helper.VAL\n',
+            'class First_Helper(FactorBase):\n    VAL = 5\n{c}    def calculate_factor(self, data): return 5\n',
+            ('First', 'First_Helper'),
+        ),
+        (
+            'internal_cls_vs_public_ak_cls_name',
+            'class Helper: VAL = 2\nclass First(FactorBase):\n{c}    def calculate_factor(self, data): return Helper.VAL\n',
+            'class _ak_cls_First_Helper(FactorBase):\n    VAL = 5\n{c}    def calculate_factor(self, data): return 5\n',
+            ('First', '_ak_cls_First_Helper'),
+        ),
+        (
+            'helper_fn_vs_public_first_helper',
+            'def Helper(): return 2\nclass First(FactorBase):\n{c}    def calculate_factor(self, data): return Helper()\n',
+            'class First_Helper(FactorBase):\n{c}    def calculate_factor(self, data): return 5\n',
+            ('First', 'First_Helper'),
+        ),
+        (
+            'cross_factor_concatenated_prefix',
+            'x_y = 2\nclass First(FactorBase):\n{c}    def calculate_factor(self, data): return x_y\n',
+            'y = 5\nclass First_x(FactorBase):\n{c}    def calculate_factor(self, data): return y\n',
+            ('First', 'First_x'),
+        ),
+    ],
+)
+@pytest.mark.parametrize('reverse', [False, True])
+def test_internal_class_cannot_overwrite_public_entry(tmp_path, monkeypatch, case_id, src_a, src_b, entry_names, reverse):
+    """NERE-3890 Gate 1 R1/R2 P1-1 (I5): cross-file reserved names prevent generated symbols from colliding with public entries or sibling prefixes."""
+    import sys
+    for name in ('factor_base', 'utils.factor_base', 'jq_adapter', 'utils.jq_adapter'):
+        monkeypatch.setitem(sys.modules, name, sys.modules.get(name))
+    a, b, out = (tmp_path / f'{s}.py' for s in ('a', 'b', 'bundle'))
+    contract = '    FACTOR_CONTRACT = {"lookback_sessions": 2, "required_fields": ("close",)}\n'
+    header = 'from utils.factor_base import FactorBase\n'
+    a.write_text(header + src_a.format(c=contract))
+    b.write_text(header + src_b.format(c=contract))
+    files = [str(b), str(a)] if reverse else [str(a), str(b)]
+    assert builder.build_jq_strategy_main([
+        '--public', '--factor-files', *files, '--single-file', '--out', str(out),
+    ]) == 0
+    ns = {'__name__': 'review_bundle'}
+    exec(out.read_text(), ns)
+    assert tuple(ns[n].calculate_factor(None, None) for n in entry_names) == (2, 5), case_id
+
+
+def test_public_entries_in_one_source_share_class_identity(tmp_path, monkeypatch):
+    """NERE-3890 Gate 1 R1 P1-2 (I5): co-located FactorBase classes preserve shared class identity."""
+    import sys
+    for name in ('factor_base', 'utils.factor_base', 'jq_adapter', 'utils.jq_adapter'):
+        monkeypatch.setitem(sys.modules, name, sys.modules.get(name))
+    src, out = tmp_path / 'factors.py', tmp_path / 'bundle.py'
+    contract = '    FACTOR_CONTRACT = {"lookback_sessions": 2, "required_fields": ("close",)}\n'
+    src.write_text('from utils.factor_base import FactorBase\nclass First(FactorBase):\n'
+                   + contract + '    def calculate_factor(self, data): return isinstance(data, Second)\n'
+                   + 'class Second(FactorBase):\n' + contract
+                   + '    def calculate_factor(self, data): return 5\n')
+    assert builder.build_jq_strategy_main([
+        '--public', '--factor-files', str(src), '--single-file', '--out', str(out),
+    ]) == 0
+    ns = {'__name__': 'review_bundle'}
+    exec(out.read_text(), ns)
+    assert ns['First'].calculate_factor(None, object.__new__(ns['Second']))
+
+
+@pytest.mark.parametrize(
+    ('case_id', 'sources', 'prefixes', 'check'),
+    [
+        (
+            'p1_3_dunder_helper',
+            ['def __helper__(): return 2\ndef read(): return __helper__()\n',
+             'def __helper__(): return 5\ndef read(): return __helper__()\n'],
+            ['First', 'Second'],
+            lambda ns: (ns['First_read'](), ns['Second_read']()) == (2, 5),
+        ),
+        (
+            'p1_4_import_augassign',
+            ['from math import pi as value\nvalue += 2\ndef read(): return value\n',
+             'from math import pi as value\nvalue += 5\ndef read(): return value\n'],
+            ['First', 'Second'],
+            lambda ns: (
+                ns['First_read']() == pytest.approx(3.141592653589793 + 2)
+                and ns['Second_read']() == pytest.approx(3.141592653589793 + 5)
+                and 'value' not in ns
+            ),
+        ),
+        (
+            'p1_5_global_nested_def',
+            ['def read():\n    global state\n    def state(): return 3\n    return state()\n',
+             'def read():\n    global state\n    class state:\n        VAL = 7\n    return state.VAL\n'],
+            ['First', 'Second'],
+            lambda ns: (ns['First_read'](), ns['Second_read']()) == (3, 7) and 'state' not in ns,
+        ),
+        (
+            'p1_6_nested_class_shadow',
+            ['class Helper: VAL = 2\nclass First:\n    class Helper: VAL = 5\n'
+             '    def read(self): return self.Helper.VAL + Helper.VAL\n'],
+            ['First'],
+            lambda ns: ns['First']().read() == 7,
+        ),
+    ],
+)
+def test_namespace_isolation_r1_regressions(case_id, sources, prefixes, check):
+    """NERE-3890 Gate 1 R1 P1-3..P1-6 (I5): dunder helpers, import AugAssign, global nested defs, and nested class shadow."""
+    from targets.jq_cloud._build.ast_rewriter import rename_top_level_functions
+
+    ns = {}
+    exec('\n'.join(rename_top_level_functions(s, p) for s, p in zip(sources, prefixes)), ns)
+    assert check(ns), case_id
+
+
+def test_namespace_isolation_preserves_nested_lexical_scopes():
+    """NERE-3890 (Spec-First #3, I5): preserve nonlocal, decorators, defaults, bases, starred comps, and same-line lambdas."""
+    from targets.jq_cloud._build.ast_rewriter import rename_top_level_functions
+
+    def make_scope_src(base_val: int) -> str:
+        return f'''x = {base_val}
+b = 999
+rows = [(1, {base_val}, {base_val} + 1)]
+
+def deco(fn):
+    def wrapped(*args, **kwargs):
+        return ('outer', fn(*args, **kwargs))
+    return wrapped
+
+def helper():
+    return {base_val}
+
+class Base:
+    BASE_VAL = {base_val}
+
+class Child(Base):
+    comp_vals = [x for x in range(2)]
+    outer_x = x
+    def helper(self):
+        return helper() + self.BASE_VAL + self.outer_x
+
+@deco
+def run_all(x=x):
+    def deco(fn):
+        return lambda: fn() + 1
+
+    def closure():
+        x = 1
+        def inner():
+            nonlocal x
+            x += 2
+            return x
+        return inner(), x
+
+    @deco
+    def local_dec():
+        return x
+
+    starred_comp = [b for a, *b in rows]
+    pair = (lambda v: v + x, lambda x: x * 3)
+    return (x, closure(), local_dec(), starred_comp, pair[0](1), pair[1](4), Child().helper(), Child.comp_vals, b)
+'''
+
+    left_src, right_src = make_scope_src(10), make_scope_src(50)
+    left_ref, right_ref = {}, {}
+    exec(left_src, left_ref)
+    exec(right_src, right_ref)
+    expected_left = left_ref['run_all']()
+    expected_right = right_ref['run_all']()
+
+    merged: dict = {}
+    exec(
+        rename_top_level_functions(left_src, 'First')
+        + '\n'
+        + rename_top_level_functions(right_src, 'Second'),
+        merged,
+    )
+    assert merged['First_run_all']() == expected_left
+    assert merged['Second_run_all']() == expected_right
+    assert (merged['First_x'], merged['Second_x']) == (10, 50)
+    assert 'x' not in merged and 'b' not in merged and 'Base' not in merged
 
 
 @pytest.mark.parametrize(
