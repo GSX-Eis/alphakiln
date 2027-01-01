@@ -25,8 +25,26 @@ _PANDAS_SQL_DISPATCH: dict[str, str] = {
 }
 # Standalone factor snippets can rely on pre-bound names. Explicit bindings win.
 _IMPLICIT_IMPORTS = {
-    "pd": "pandas", "np": "numpy", "pl": "polars", "Path": "pathlib.Path", "open": "builtins.open",
+    "pd": "pandas", "np": "numpy", "pl": "polars", "Path": "pathlib.Path",
+    "open": "builtins.open", "builtins": "builtins",
+    "__import__": "builtins.__import__", "getattr": "builtins.getattr", "vars": "builtins.vars",
 }
+_EXTERNAL_INSTANCE_TYPES = frozenset({"pathlib.Path", "pathlib.PosixPath", "pathlib.WindowsPath"})
+_CLASS_INSTANCE_ORIGINS = _EXTERNAL_INSTANCE_TYPES | frozenset({"pandas.DataFrame", "pandas.Series"})
+_HTTP_VERBS = frozenset({"get", "post", "put", "patch", "delete", "head", "options", "request"})
+
+
+@dataclass(frozen=True)
+class _Origin:
+    kind: str  # unbound | local_value | dataframe | managed_conn | imported | module_dict | instance | external_source | dynamic_module
+    ref: str = ""
+    path: Path | None = None
+
+
+_UNBOUND_ORIGIN = _Origin("unbound")
+_LOCAL_ORIGIN = _Origin("local_value")
+_DF_ORIGIN = _Origin("dataframe")
+_MANAGED_ORIGIN = _Origin("managed_conn")
 _UNSUPPORTED_READ_SQL_TABLE_NOTE = (
     "unsupported_api: pandas.read_sql_table requires SQLAlchemy and is unsupported on native DuckDB connections"
 )
@@ -1131,6 +1149,7 @@ class _LocalModules:
         self.trees = {path: tree}
         self.imports = {}
         self.bound_names: dict[Path, set[str]] = {}
+        self.init_origins: dict[Path, tuple[dict[str, set[_Origin]], dict[str, tuple[Path, str]]]] = {}
 
     def module_names(self, path: Path) -> set[str]:
         if path not in self.bound_names:
@@ -1146,6 +1165,8 @@ class _LocalModules:
             if level > len(path.parents):
                 continue
             for alias in node.names:
+                if alias.name == "*":
+                    continue
                 module = node.module if isinstance(node, ast.ImportFrom) else alias.name
                 symbol = alias.name if isinstance(node, ast.ImportFrom) and module else ""
                 key = alias.asname or alias.name
@@ -1166,10 +1187,112 @@ class _LocalModules:
                         continue
         return bindings
 
+    def import_stmt_origins(
+        self, path: Path, stmt: ast.Import | ast.ImportFrom,
+    ) -> tuple[dict[str, _Origin], dict[str, tuple[Path, str]]]:
+        bound = self.bindings(path, [stmt])
+        out: dict[str, _Origin] = {}
+        dotted_local: dict[str, tuple[Path, str]] = {}
+        for alias in stmt.names:
+            if alias.name == "*":
+                continue
+            raw_key = alias.asname or alias.name
+            src_path, sym = bound.get(raw_key, (None, ""))
+            if isinstance(stmt, ast.Import) and not alias.asname and "." in alias.name:
+                root = alias.name.partition(".")[0]
+                out[root] = _Origin("imported", root)
+                if src_path is not None:
+                    dotted_local[alias.name] = (src_path, sym)
+            else:
+                out[raw_key] = _Origin("imported", sym, src_path)
+        return out, dotted_local
+
     def module_imports(self, path: Path) -> dict[str, tuple[Path | None, str]]:
         if path not in self.imports:
             self.imports[path] = self.bindings(path, self.trees[path].body)
         return self.imports[path]
+
+    def resolve_symbol(
+        self, path: Path, name: str,
+    ) -> tuple[Path | None, ast.ClassDef | None, ast.FunctionDef | ast.AsyncFunctionDef | None]:
+        if path not in self.trees:
+            try:
+                self.trees[path] = ast.parse(path.read_bytes(), filename=path.name)
+            except (OSError, SyntaxError, ValueError):
+                return path, None, None
+        owner = None
+        body = self.trees[path].body
+        for part in name.split("."):
+            if not part:
+                continue
+            matches = [n for n in body if isinstance(n, (*_METHOD, ast.ClassDef)) and n.name == part]
+            if len(matches) != 1:
+                return path, None, None
+            node = matches[0]
+            if isinstance(node, ast.ClassDef):
+                owner, body = node, node.body
+            else:
+                return path, owner, node
+        return path, owner, None
+
+    def module_initial_origins(self, path: Path) -> tuple[dict[str, set[_Origin]], dict[str, tuple[Path, str]]]:
+        """Flow-sensitively collect module-level symbol origins for methods/classes."""
+        if path in self.init_origins:
+            orig, dotted = self.init_origins[path]
+            return {k: set(v) for k, v in orig.items()}, dict(dotted)
+        env: dict[str, set[_Origin]] = {}
+        dotted: dict[str, tuple[Path, str]] = {}
+
+        def _br(blocks: list[list[ast.stmt]], *, keep_pre: bool = False, hnames: list[str | None] | None = None) -> None:
+            snap = {k: set(v) for k, v in env.items()}
+            states = [snap] if keep_pre else []
+            for idx, blk in enumerate(blocks):
+                env.clear(); env.update({k: set(v) for k, v in snap.items()})
+                if hnames and (hn := hnames[idx]):
+                    env[hn] = {_LOCAL_ORIGIN}
+                _walk(blk); states.append({k: set(v) for k, v in env.items()})
+            _merge_origin_maps(env, states)
+
+        def _bind(target: ast.AST, rhs: set[_Origin]) -> None:
+            keep = {o for o in rhs if (o.kind == "imported" and o.path is None and o.ref not in _PANDAS_SQL_DISPATCH and _external_reader(o.ref)) or o.kind == "dynamic_module"}
+            bound = keep or {_LOCAL_ORIGIN}
+            for n in _iter_assigned_names(target):
+                env[n] = set(bound) if isinstance(target, ast.Name) else {_LOCAL_ORIGIN}
+
+        def _walk(stmts: list[ast.stmt]) -> None:
+            for st in stmts:
+                if isinstance(st, (ast.Import, ast.ImportFrom)):
+                    imp_o, imp_d = self.import_stmt_origins(path, st)
+                    env.update({k: {o} for k, o in imp_o.items()}); dotted.update(imp_d)
+                elif isinstance(st, (*_METHOD, ast.ClassDef)):
+                    env[st.name] = {_LOCAL_ORIGIN}
+                elif isinstance(st, ast.Assign) or (isinstance(st, ast.AnnAssign) and st.value is not None):
+                    rhs = _eval_expr_origins(st.value, env, dotted, {}, self)
+                    for t in (st.targets if isinstance(st, ast.Assign) else [st.target]):
+                        _bind(t, rhs)
+                elif isinstance(st, ast.Delete):
+                    env.update({t.id: {_UNBOUND_ORIGIN} for t in st.targets if isinstance(t, ast.Name)})
+                elif isinstance(st, ast.If):
+                    _br([st.body, st.orelse])
+                elif isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
+                    snap = {k: set(v) for k, v in env.items()}
+                    if isinstance(st, (ast.For, ast.AsyncFor)):
+                        _bind(st.target, _eval_expr_origins(st.iter, env, dotted, {}, self, iter_elems=True))
+                    _walk(st.body); s1 = {k: set(v) for k, v in env.items()}
+                    env.clear(); env.update({k: set(v) for k, v in snap.items()})
+                    _walk(st.orelse); _merge_origin_maps(env, [snap, s1, {k: set(v) for k, v in env.items()}])
+                elif isinstance(st, (ast.With, ast.AsyncWith)):
+                    for it in st.items:
+                        if it.optional_vars is not None:
+                            _bind(it.optional_vars, _eval_expr_origins(it.context_expr, env, dotted, {}, self))
+                    _walk(st.body)
+                elif isinstance(st, ast.Try) or (hasattr(ast, "TryStar") and isinstance(st, ast.TryStar)):
+                    _br([st.body + st.orelse, *(h.body for h in st.handlers)], hnames=[None, *(h.name for h in st.handlers)])
+                    _walk(st.finalbody)
+
+        _walk(self.trees[path].body)
+        self.init_origins[path] = ({k: set(v) for k, v in env.items()}, dict(dotted))
+        return env, dotted
 
     @staticmethod
     def external_name(name: str, bindings: dict[str, tuple[Path | None, str]]) -> str:
@@ -1197,23 +1320,7 @@ class _LocalModules:
             if path is None:
                 return None, None, None
             name = ".".join(filter(None, (symbol, suffix)))
-            if path not in self.trees:
-                try:
-                    self.trees[path] = ast.parse(path.read_bytes(), filename=path.name)
-                except (OSError, SyntaxError, ValueError):
-                    return path, None, None
-        owner = None
-        body = self.trees[path].body
-        for part in name.split("."):
-            matches = [n for n in body if isinstance(n, (*_METHOD, ast.ClassDef)) and n.name == part]
-            if len(matches) != 1:
-                return path, None, None
-            node = matches[0]
-            if isinstance(node, ast.ClassDef):
-                owner, body = node, node.body
-            else:
-                return path, owner, node
-        return path, owner, None
+        return self.resolve_symbol(path, name)
 
     def factor_classes(
         self, path: Path, cls: ast.ClassDef, visiting: set[ast.ClassDef],
@@ -1249,9 +1356,11 @@ class _LocalClosure:
     free_vars: frozenset[str]
     dflt_conn: frozenset[str]
     dflt_der: frozenset[str]
-    last_sig: tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str]]
+    dflt_origins: dict[str, frozenset[_Origin]]
+    last_sig: tuple[Any, ...]
     outer_conn: set[str]
     outer_der: set[str]
+    outer_origins: dict[str, set[_Origin]]
     returns_conn: bool = False
 
 
@@ -1335,24 +1444,143 @@ def _collect_scope_info(body: list[ast.stmt], params: set[str]) -> tuple[set[str
     return local_bound, nonlocals, frozenset((loads - local_bound - globals_) | nonlocals)
 
 
+_EXT_MOD_APIS: dict[str, frozenset[str]] = {
+    "pyarrow": frozenset({"OSFile", "memory_map", "input_stream"}),
+    "pyarrow.fs": frozenset({"LocalFileSystem", "S3FileSystem", "GcsFileSystem", "HadoopFileSystem", "FileSystem"}),
+    "requests": _HTTP_VERBS | {"Session"}, "requests.api": _HTTP_VERBS, "requests.sessions": _HTTP_VERBS | {"Session"},
+    "httpx": _HTTP_VERBS | {"stream", "Client", "AsyncClient"},
+    "urllib.request": frozenset({"urlopen", "urlretrieve", "build_opener", "OpenerDirector"}),
+    "http.client": frozenset({"HTTPConnection", "HTTPSConnection"}),
+    "socket": frozenset({"socket", "create_connection", "create_server", "fromfd"}),
+    "aiohttp": frozenset({"ClientSession", "request"}),
+    "urllib3": frozenset({"request", "PoolManager", "HTTPConnectionPool", "HTTPSConnectionPool"}),
+    "numpy": frozenset({"load", "loadtxt", "genfromtxt", "fromfile", "memmap"}),
+    "io": frozenset({"open", "FileIO", "open_code"}),
+    "os": frozenset({"open", "fdopen", "popen"}),
+    "sqlite3": frozenset({"connect"}), "h5py": frozenset({"File"}), "builtins": frozenset({"open"}),
+    "sqlalchemy": frozenset({"create_engine"}), "sqlalchemy.engine": frozenset({"create_engine"}),
+}
+_PA_IO_MODS = frozenset({"pyarrow.parquet", "pyarrow.csv", "pyarrow.dataset", "pyarrow.feather", "pyarrow.json", "pyarrow.orc", "pyarrow.ipc"})
+_PA_IO_APIS = frozenset({"dataset", "parquet_dataset", "ParquetFile", "ParquetDataset", "ORCFile", "RecordBatchFileReader", "RecordBatchStreamReader"})
+_SCIPY_IO_APIS = frozenset({"loadmat", "mmread", "readsav", "netcdf_file", "hb_read", "loadarff", "read", "FortranFile"})
+
+
 def _external_reader(name: str) -> bool:
     """Match resolved library APIs, never a method name alone."""
     module, _, api = name.rpartition(".")
     if module == "duckdb":
-        return api in {"connect", "execute", "sql", "query", "table", "query_df"} or (
-            api.startswith(("read_", "from_")) and api not in {"from_df", "from_arrow"}
-        )
+        return api in {"connect", "execute", "sql", "query", "table", "query_df"} or (api.startswith(("read_", "from_")) and api not in {"from_df", "from_arrow"})
+    if module == "duckdb.default_connection":
+        return api in _CONNECTION_SQL or api == "table" or api.startswith(("read_", "from_"))
     if module == "pandas" or module.startswith("pandas.io."):
-        return api.startswith("read_")
-    if module == "polars":
+        return api.startswith("read_") or api in {"HDFStore", "ExcelFile"}
+    if module == "polars" or module.startswith("polars.io."):
         return api.startswith(("read_", "scan_"))
-    if module in {"pyarrow.parquet", "pyarrow.csv", "pyarrow.dataset"}:
-        return api.startswith(("read_", "open_")) or api in {"dataset", "ParquetFile", "ParquetDataset"}
-    return name in {
-        "sqlite3.connect", "sqlalchemy.create_engine", "sqlalchemy.engine.create_engine",
-        "numpy.load", "numpy.loadtxt", "numpy.genfromtxt", "builtins.open", "io.open",
-        "pathlib.Path.open", "pathlib.Path.read_text", "pathlib.Path.read_bytes",
-    }
+    if module == "dask.dataframe" or module.startswith("dask.dataframe.io."):
+        return api.startswith("read_")
+    if module in _PA_IO_MODS:
+        return api.startswith(("read_", "open_")) or api in _PA_IO_APIS
+    if module == "scipy.io" or module.startswith("scipy.io."):
+        return api in _SCIPY_IO_APIS
+    if module in _EXTERNAL_INSTANCE_TYPES:
+        return api in {"open", "read_text", "read_bytes"}
+    return api in _EXT_MOD_APIS.get(module, ())
+
+
+def _merge_origin_maps(dst: dict[str, set[_Origin]], states: list[dict[str, set[_Origin]]]) -> None:
+    keys = set().union(*(s.keys() for s in states))
+    dst.clear()
+    for k in keys:
+        default = _LOCAL_ORIGIN if "." in k else _UNBOUND_ORIGIN
+        dst[k] = {o for s in states for o in (s.get(k) or (default,))}
+
+
+def _attr_origin(o: _Origin, attr: str, dotted_local: dict[str, tuple[Path, str]]) -> _Origin:
+    if o.kind in ("imported", "instance"):
+        if attr == "__dict__" and o.kind == "imported":
+            return _Origin("module_dict", o.ref, o.path)
+        nxt = f"{o.ref}.{attr}" if o.ref else attr
+        if o.path is None and (loc := dotted_local.get(nxt)) is not None:
+            return _Origin("imported", loc[1], loc[0])
+        return _Origin("imported", nxt, o.path)
+    if o.kind == "dynamic_module":
+        return _Origin("dynamic_module", f"{o.ref}.{attr}" if o.ref else attr)
+    return _Origin("external_source", o.ref) if o.kind == "external_source" else _LOCAL_ORIGIN
+
+
+def _eval_expr_origins(
+    expr: ast.AST, sym_origins: dict[str, set[_Origin]], dotted_local: dict[str, tuple[Path, str]],
+    consts: dict[str, Any], modules: _LocalModules, connections: set[str] = frozenset(), *, iter_elems: bool = False,
+) -> set[_Origin]:
+    def rec(node: ast.AST) -> set[_Origin]:
+        while isinstance(node, ast.NamedExpr):
+            node = node.value
+        if isinstance(node, ast.Name):
+            out = {_MANAGED_ORIGIN} if node.id in connections else set()
+            for o in sym_origins.get(node.id) or (_UNBOUND_ORIGIN,):
+                if o.kind != "unbound":
+                    out.add(o)
+                elif node.id == "__builtins__":
+                    out.update((_Origin("imported", "builtins"), _Origin("module_dict", "builtins")))
+                else:
+                    out.add(_Origin("imported", imp) if (imp := _IMPLICIT_IMPORTS.get(node.id)) else o)
+            return out or {_LOCAL_ORIGIN}
+        if isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name) and node.value.id == "self" and (sa := sym_origins.get(f"self.{node.attr}")):
+                return set(sa)
+            return {_attr_origin(o, node.attr, dotted_local) for o in rec(node.value)} or {_LOCAL_ORIGIN}
+        if isinstance(node, ast.Subscript):
+            key_s = _const_str(node.slice, consts)
+            return {
+                (_Origin("imported", f"{o.ref}.{key_s}" if o.ref else key_s, o.path) if key_s is not None else _Origin("dynamic_module", o.ref))
+                if o.kind == "module_dict" else (_DF_ORIGIN if o.kind == "dataframe" else _LOCAL_ORIGIN)
+                for o in rec(node.value)
+            } or {_LOCAL_ORIGIN}
+        if isinstance(node, ast.IfExp):
+            return rec(node.body) | rec(node.orelse)
+        if isinstance(node, ast.BoolOp):
+            return {o for v in node.values for o in rec(v)} or {_LOCAL_ORIGIN}
+        if isinstance(node, ast.Call):
+            func = node.func
+            while isinstance(func, ast.NamedExpr):
+                func = func.value
+            if isinstance(func, ast.Attribute) and func.attr == "get":
+                if mod_dicts := [o for o in rec(func.value) if o.kind == "module_dict"]:
+                    key_s = _const_str(node.args[0], consts) if node.args else None
+                    return {_Origin("imported", f"{o.ref}.{key_s}" if o.ref else key_s, o.path) if key_s is not None else _Origin("dynamic_module", o.ref) for o in mod_dicts}
+            out = set()
+            for o in rec(func):
+                if o.kind == "imported" and o.path is None and o.ref == "builtins.getattr" and len(node.args) >= 2:
+                    attr_s = _const_str(node.args[1], consts)
+                    for bo in rec(node.args[0]):
+                        out.add(_attr_origin(bo, attr_s, dotted_local) if attr_s is not None else (
+                            _Origin("dynamic_module", bo.ref)
+                            if (bo.kind in ("imported", "dynamic_module", "external_source") or (bo.kind == "instance" and bo.ref in _EXTERNAL_INSTANCE_TYPES))
+                            else _LOCAL_ORIGIN
+                        ))
+                elif o.kind == "imported" and o.path is None and o.ref == "builtins.vars" and len(node.args) == 1:
+                    out.update(_Origin("module_dict", bo.ref, bo.path) if bo.kind == "imported" else (_Origin("dynamic_module", bo.ref) if bo.kind == "dynamic_module" else _LOCAL_ORIGIN) for bo in rec(node.args[0]))
+                elif o.kind == "imported" and o.path is None and o.ref in ("importlib.import_module", "builtins.__import__"):
+                    pos_a, kw_a, unr = _resolve_call_args(node, consts)
+                    arg0 = pos_a[0] if pos_a else kw_a.get("name")
+                    out.add(_Origin("dynamic_module", "" if (unr or arg0 is None) else (_const_str(arg0, consts) or "")))
+                elif o.kind == "imported" and o.path is None:
+                    out.add(_Origin("external_source", o.ref) if _external_reader(o.ref) else (_Origin("instance", o.ref) if o.ref in _CLASS_INSTANCE_ORIGINS else _LOCAL_ORIGIN))
+                elif o.kind == "imported" and o.path is not None:
+                    _, owner, method = modules.resolve_symbol(o.path, o.ref)
+                    out.add(_Origin("instance", o.ref, o.path) if (owner is not None and method is None) else _LOCAL_ORIGIN)
+                else:
+                    out.add(o if o.kind in ("dynamic_module", "external_source") else _LOCAL_ORIGIN)
+            if isinstance(func, ast.Attribute) and out == {_LOCAL_ORIGIN}:
+                recv_os = rec(func.value)
+                if recv_os and all(ro.kind == "dataframe" or (ro.kind == "instance" and ro.ref in ("pandas.DataFrame", "pandas.Series")) for ro in recv_os):
+                    return {_DF_ORIGIN}
+            return out or {_LOCAL_ORIGIN}
+        return {_LOCAL_ORIGIN}
+
+    if iter_elems:
+        return ({o for elt in expr.elts for o in rec(elt)} or {_LOCAL_ORIGIN}) if isinstance(expr, (ast.List, ast.Tuple, ast.Set)) else {_LOCAL_ORIGIN}
+    return rec(expr)
 
 
 def _is_connection(
@@ -2146,14 +2374,18 @@ class _FactorFileAuditor:
 
     def _audit_body(
         self, fn: ast.FunctionDef | ast.AsyncFunctionDef, base_c: dict[str, Any], base_d: set[str], base_m: set[str], data_aliases: set[str],
-        *, init_state: tuple[set[str], dict[str, str], dict[str, _CallableBinding], set[str], set[str], set[str]] | None = None,
+        *, init_state: tuple[
+            set[str], dict[str, str], dict[str, _CallableBinding], set[str], set[str], set[str],
+            dict[str, set[_Origin]], dict[str, tuple[Path, str]],
+        ] | None = None,
         init_assigned: set[str] | frozenset[str] = frozenset(),
-    ) -> tuple[bool, set[str], set[str], set[str], set[str]]:
+    ) -> tuple[bool, set[str], set[str], set[str], set[str], dict[str, set[_Origin]]]:
         consts, params, pos = dict(base_c), {a.arg for a in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)}, [*fn.args.posonlyargs, *fn.args.args]
         passthrough = frozenset(a.arg for a in (fn.args.vararg, fn.args.kwarg) if a is not None)
         local_bound, nonlocals, _ = _collect_scope_info(fn.body, params | set(passthrough))
         outer_conn_writes: set[str] = set()
         outer_der_writes: set[str] = set()
+        outer_origin_writes: dict[str, set[_Origin]] = defaultdict(set)
         local_closures: list[_LocalClosure] = []
         closure_by_node: dict[int, _LocalClosure] = {}
         named_closures: dict[str, _LocalClosure] = {}
@@ -2208,46 +2440,58 @@ class _FactorFileAuditor:
         # A real import or assignment takes precedence over the injected default.
         module_names = self.modules.module_names(self.path)
         injected = set(self.cap.managed_connections) - module_names - local_bound
-        connections, instances, callables, conn_derived, self_conn_attrs, self_conn_derived = (
-            (set(init_state[0]), dict(init_state[1]), dict(init_state[2]), set(init_state[3]), set(init_state[4]), set(init_state[5]))
-            if init_state is not None
-            else (
-                injected | (params & self.cap.managed_connections),
-                {"self": self.owner.name, "cls": self.owner.name} if self.owner else {},
-                {}, set(), set(self.cap.managed_connections) - self.rebound_connections.get(self.owner, set()), set(),
+        if init_state is not None:
+            connections, instances, callables, conn_derived, self_conn_attrs, self_conn_derived = (
+                set(init_state[0]), dict(init_state[1]), dict(init_state[2]), set(init_state[3]), set(init_state[4]), set(init_state[5]),
             )
-        )
+            sym_origins, dotted_local = {k: set(v) for k, v in init_state[6].items()}, dict(init_state[7])
+        else:
+            connections = injected | (params & self.cap.managed_connections)
+            instances = {"self": self.owner.name, "cls": self.owner.name} if self.owner else {}
+            callables, conn_derived, self_conn_derived = {}, set(), set()
+            self_conn_attrs = set(self.cap.managed_connections) - self.rebound_connections.get(self.owner, set())
+            sym_origins, dotted_local = ({}, {}) if (fn.name == "<scope>" and self.owner is None) else self.modules.module_initial_origins(self.path)
+            for p in params | set(passthrough):
+                sym_origins[p] = {_DF_ORIGIN} if p in data_aliases else ({_MANAGED_ORIGIN} if p in connections else {_LOCAL_ORIGIN})
         returns_conn = False
-        # Mask module imports at the root name before applying explicit local imports.
-        imports = {
-            key: binding for key, binding in self.modules.module_imports(self.path).items()
-            if key.partition(".")[0] not in local_bound
-        }
-        imports.update(self.modules.bindings(self.path, fn.body))
         _sets = (connections, conn_derived, self_conn_attrs, self_conn_derived)
 
         def _snap():
-            return (*(set(s) for s in _sets), dict(instances), dict(callables))
+            return (*(set(s) for s in _sets), dict(instances), dict(callables), {k: set(v) for k, v in sym_origins.items()})
 
         def _restore(st):
             for dst, src in zip(_sets, st[:4]):
                 dst.clear(); dst.update(src)
             instances.clear(); instances.update(st[4]); callables.clear(); callables.update(st[5])
+            sym_origins.clear(); sym_origins.update({k: set(v) for k, v in st[6].items()})
 
         def _merge(states):
-            for i, dst in enumerate(_sets):
-                dst.clear(); dst.update(*(s[i] for s in states))
+            for idx, (safe_s, der_s) in enumerate(((connections, conn_derived), (self_conn_attrs, self_conn_derived))):
+                all_s = set().union(*(s[idx * 2] for s in states))
+                keep = set(states[0][idx * 2]).intersection(*(s[idx * 2] for s in states[1:]))
+                safe_s.clear(); safe_s.update(keep)
+                der_s.clear(); der_s.update(*(s[idx * 2 + 1] for s in states), all_s - keep)
             instances.clear(); instances.update({k: v for k, v in states[0][4].items() if all(s[4].get(k) == v for s in states[1:])})
             callables.clear(); callables.update({k: v for k, v in states[0][5].items() if all(s[5].get(k) == v for s in states[1:])})
+            _merge_origin_maps(sym_origins, [s[6] for s in states])
 
-        def _run_branches(blocks: list[list[ast.stmt]], *, include_pre: bool = False, isolate_assigned: bool = False) -> None:
+        static_consts = {k: v for k, v in consts.items() if k not in params}
+
+        def _eval_origins(expr: ast.AST, *, iter_elems: bool = False) -> set[_Origin]:
+            return _eval_expr_origins(expr, sym_origins, dotted_local, static_consts, self.modules, connections, iter_elems=iter_elems)
+
+        def _run_branches(blocks: list[list[ast.stmt]], *, include_pre: bool = False, isolate_assigned: bool = False, handler_names: list[str | None] | None = None) -> None:
             nonlocal assigned_cols
             snap, before_assigned = _snap(), set(assigned_cols)
             merged_assigned, states = set(before_assigned), ([snap] if include_pre else [])
-            for blk in blocks:
+            for idx, blk in enumerate(blocks):
                 if isolate_assigned:
                     assigned_cols = set(before_assigned)
-                _restore(snap); _audit_stmts(blk); merged_assigned.update(assigned_cols); states.append(_snap())
+                _restore(snap)
+                if handler_names and (hn := handler_names[idx]):
+                    connections.discard(hn); conn_derived.discard(hn); instances.pop(hn, None); callables.pop(hn, None); named_closures.pop(hn, None)
+                    sym_origins[hn] = {_LOCAL_ORIGIN}
+                _audit_stmts(blk); merged_assigned.update(assigned_cols); states.append(_snap())
             if isolate_assigned:
                 assigned_cols = merged_assigned
             _merge(states)
@@ -2269,22 +2513,41 @@ class _FactorFileAuditor:
             if name != "self" and (name in nonlocals or name not in local_bound):
                 outer_der_writes.add(name)
 
-        def _apply_outer_writes(child_oc: set[str], child_od: set[str]) -> None:
+        def _mark_outer_origin(name: str, origs: set[_Origin]) -> None:
+            if name in nonlocals:
+                outer_origin_writes[name].update(origs)
+
+        def _apply_outer_writes(child_oc: set[str], child_od: set[str], child_oo: dict[str, set[_Origin]] | None = None) -> None:
             for n in child_oc:
-                connections.add(n); callables.pop(n, None)
+                connections.add(n); callables.pop(n, None); sym_origins[n] = {_MANAGED_ORIGIN}
                 if n in nonlocals or n not in local_bound:
                     outer_conn_writes.add(n)
             for n in child_od:
                 conn_derived.add(n); callables.pop(n, None)
                 if n in nonlocals or n not in local_bound:
                     outer_der_writes.add(n)
+            for n, origs in (child_oo or {}).items():
+                if origs:
+                    sym_origins[n] = (sym_origins.get(n) or set()) | set(origs)
+                    if n in nonlocals:
+                        outer_origin_writes[n].update(origs)
 
-        def _closure_sig(free_vars: frozenset[str]) -> tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str]]:
+        def _apply_import(stmt: ast.Import | ast.ImportFrom) -> None:
+            imp_o, imp_d = self.modules.import_stmt_origins(self.path, stmt)
+            dotted_local.update(imp_d)
+            for k, o in imp_o.items():
+                connections.discard(k); conn_derived.discard(k)
+                instances.pop(k, None); callables.pop(k, None); named_closures.pop(k, None)
+                sym_origins[k] = {o}
+                _mark_outer_origin(k, {o})
+
+        def _closure_sig(free_vars: frozenset[str]) -> tuple[Any, ...]:
             return (
                 frozenset(connections & free_vars),
                 frozenset(conn_derived & free_vars),
                 frozenset(self_conn_attrs) if "self" in free_vars else frozenset(),
                 frozenset(self_conn_derived) if "self" in free_vars else frozenset(),
+                frozenset((k, frozenset(v)) for k, v in sym_origins.items() if k in free_vars or ("self" in free_vars and k.startswith("self."))),
             )
 
         def _taint_target(target: ast.AST) -> None:
@@ -2305,7 +2568,8 @@ class _FactorFileAuditor:
             if isinstance(cur, ast.Name) and cur.id != "self":
                 conn_derived.add(cur.id); callables.pop(cur.id, None); _mark_outer_der(cur.id)
 
-        def _track_binding(target: ast.AST, value: ast.AST) -> None:
+        def _track_binding(target: ast.AST, value: ast.AST, *, value_origins: set[_Origin] | None = None) -> None:
+            val_os = set(value_origins) if value_origins is not None else _eval_origins(value)
             if isinstance(target, ast.Subscript):
                 if _has_conn(value):
                     _taint_target(target)
@@ -2314,11 +2578,13 @@ class _FactorFileAuditor:
                 if isinstance(target.value, ast.Name) and target.value.id == "self":
                     if _is_conn(value):
                         self_conn_attrs.add(target.attr); self_conn_derived.discard(target.attr)
+                        sym_origins[f"self.{target.attr}"] = {_MANAGED_ORIGIN}
                     else:
                         self_conn_attrs.discard(target.attr)
                         if self.owner and target.attr in self.cap.managed_connections:
                             self.rebound_connections[self.owner].add(target.attr)
                         self_conn_derived.add(target.attr) if _has_conn(value) else self_conn_derived.discard(target.attr)
+                        sym_origins[f"self.{target.attr}"] = set(val_os)
                 elif _has_conn(value):
                     _taint_target(target)
                 return
@@ -2329,27 +2595,31 @@ class _FactorFileAuditor:
                     and len(target.elts) == len(value.elts)
                     and not any(isinstance(x, ast.Starred) for x in (*target.elts, *value.elts))
                 ):
-                    evaluated = [(st, _is_conn(sv), _has_conn(sv), sv) for st, sv in zip(target.elts, value.elts)]
-                    for sub_t, sub_is_conn, sub_has_conn, sub_v in evaluated:
+                    evaluated = [(st, _is_conn(sv), _has_conn(sv), _eval_origins(sv), sv) for st, sv in zip(target.elts, value.elts)]
+                    for sub_t, sub_is_conn, sub_has_conn, sub_os, sub_v in evaluated:
                         if isinstance(sub_t, ast.Name):
                             n = sub_t.id
                             instances.pop(n, None); callables.pop(n, None); named_closures.pop(n, None)
                             if sub_is_conn:
-                                connections.add(n); conn_derived.discard(n); _mark_outer_conn(n)
+                                connections.add(n); conn_derived.discard(n); sym_origins[n] = {_MANAGED_ORIGIN}
+                                _mark_outer_conn(n)
                             else:
                                 connections.discard(n); _set_conn_derived(n, sub_has_conn)
+                                sym_origins[n] = set(sub_os); _mark_outer_origin(n, sub_os)
                                 if sub_has_conn:
                                     _mark_outer_der(n)
                         elif isinstance(sub_t, (ast.Tuple, ast.List)):
-                            _track_binding(sub_t, sub_v)
+                            _track_binding(sub_t, sub_v, value_origins=sub_os)
                         elif isinstance(sub_t, ast.Attribute) and isinstance(sub_t.value, ast.Name) and sub_t.value.id == "self":
-                            _track_binding(sub_t, sub_v)
+                            _track_binding(sub_t, sub_v, value_origins=sub_os)
                         elif sub_has_conn:
                             _taint_target(sub_t)
                     return
                 has_conn = _has_conn(value)
+                target_os = set(val_os) if value_origins is not None else {_LOCAL_ORIGIN}
                 for n in _iter_assigned_names(target):
                     connections.discard(n); instances.pop(n, None); callables.pop(n, None); named_closures.pop(n, None)
+                    sym_origins[n] = set(target_os); _mark_outer_origin(n, target_os)
                     _set_conn_derived(n, has_conn)
                     if has_conn:
                         _mark_outer_der(n)
@@ -2366,6 +2636,8 @@ class _FactorFileAuditor:
                 named_closures.pop(name, None)
             is_conn = _is_conn(value)
             connections.add(name) if is_conn else connections.discard(name)
+            sym_origins[name] = {_MANAGED_ORIGIN} if is_conn else set(val_os)
+            _mark_outer_origin(name, sym_origins[name])
             instances.pop(name, None)
             if isinstance(value, ast.Call) and isinstance(value.func, (ast.Name, ast.Attribute)):
                 instances[name] = ast.unparse(value.func)
@@ -2401,30 +2673,38 @@ class _FactorFileAuditor:
             all_args = (*call_node.args, *(k.value for k in call_node.keywords), *pos_a, *kw_a.values())
             return any(_has_conn(a) for a in all_args)
 
-        def _restore_names(saved: dict[str, tuple[bool, bool, str | None, _CallableBinding | None]]) -> None:
-            for n, (in_c, in_d, inst, cb) in saved.items():
+        def _restore_names(saved: dict[str, tuple[bool, bool, str | None, _CallableBinding | None, set[_Origin] | None]]) -> None:
+            for n, (in_c, in_d, inst, cb, origs) in saved.items():
                 connections.add(n) if in_c else connections.discard(n)
                 _set_conn_derived(n, in_d)
                 instances.__setitem__(n, inst) if inst is not None else instances.pop(n, None)
                 callables.__setitem__(n, cb) if cb is not None else callables.pop(n, None)
+                sym_origins.__setitem__(n, set(origs)) if origs is not None else sym_origins.pop(n, None)
 
-        def _default_conn_sets(args: ast.arguments) -> tuple[frozenset[str], frozenset[str]]:
+        def _default_arg_state(args: ast.arguments) -> tuple[frozenset[str], frozenset[str], dict[str, frozenset[_Origin]]]:
             apos = [*args.posonlyargs, *args.args]
-            d_conn, d_der = set(), set()
+            d_conn, d_der, d_orig = set(), set(), {}
             for arg, dflt in (*zip(apos[len(apos) - len(args.defaults) :], args.defaults), *zip(args.kwonlyargs, args.kw_defaults)):
                 if dflt is not None:
                     if _is_conn(dflt):
                         d_conn.add(arg.arg)
                     elif _has_conn(dflt):
                         d_der.add(arg.arg)
-            return frozenset(d_conn), frozenset(d_der)
+                    d_orig[arg.arg] = frozenset(_eval_origins(dflt))
+            return frozenset(d_conn), frozenset(d_der), d_orig
 
-        def _audit_lambda_body(node: ast.Lambda, dflt_conn: frozenset[str], dflt_der: frozenset[str]) -> bool:
+        def _audit_lambda_body(
+            node: ast.Lambda, dflt_conn: frozenset[str], dflt_der: frozenset[str], dflt_origins: dict[str, frozenset[_Origin]],
+        ) -> bool:
             lparams = _fn_params(node.args)
-            saved = {n: (n in connections, n in conn_derived, instances.get(n), callables.get(n)) for n in lparams}
+            saved = {
+                n: (n in connections, n in conn_derived, instances.get(n), callables.get(n), set(sym_origins[n]) if n in sym_origins else None)
+                for n in lparams
+            }
             saved_nc = {n: named_closures.get(n) for n in lparams}
             for n in lparams:
                 connections.discard(n); conn_derived.discard(n); instances.pop(n, None); callables.pop(n, None); named_closures.pop(n, None)
+                sym_origins[n] = set(dflt_origins[n]) if n in dflt_origins else {_LOCAL_ORIGIN}
             connections.update(dflt_conn); conn_derived.update(dflt_der)
             _audit_expr(node.body)
             ret = _has_conn(node.body)
@@ -2437,20 +2717,26 @@ class _FactorFileAuditor:
             stmt = cl.node
             assert isinstance(stmt, _METHOD)
             iparams = _fn_params(stmt.args)
-            child_ret, child_sa, child_sd, child_oc, child_od = self._audit_body(
+            child_sym = {k: set(v) for k, v in sym_origins.items() if k not in iparams}
+            for p in iparams:
+                child_sym[p] = set(cl.dflt_origins[p]) if p in cl.dflt_origins else {_LOCAL_ORIGIN}
+            child_ret, child_sa, child_sd, child_oc, child_od, child_oo = self._audit_body(
                 stmt, consts, dyn, masks, aliases - iparams,
                 init_state=(
                     (connections - iparams) | cl.dflt_conn,
                     {k: v for k, v in instances.items() if k not in iparams},
                     {k: v for k, v in callables.items() if k not in iparams},
                     (conn_derived - iparams) | cl.dflt_der, set(self_conn_attrs), set(self_conn_derived),
+                    child_sym, dict(dotted_local),
                 ),
                 init_assigned=set(assigned_cols),
             )
             self_conn_attrs.update(child_sa); self_conn_derived.update(child_sd)
             cl.outer_conn.update(child_oc); cl.outer_der.update(child_od)
+            for k, v in child_oo.items():
+                cl.outer_origins[k].update(v)
             cl.returns_conn = cl.returns_conn or child_ret
-            _apply_outer_writes(child_oc, child_od)
+            _apply_outer_writes(child_oc, child_od, child_oo)
             if cl.name is not None and named_closures.get(cl.name) is cl and cl.returns_conn:
                 conn_derived.add(cl.name); callables.pop(cl.name, None); _mark_outer_der(cl.name)
 
@@ -2467,7 +2753,7 @@ class _FactorFileAuditor:
                             continue
                         cl.last_sig, changed = sig, True
                         if isinstance(cl.node, ast.Lambda):
-                            cl.returns_conn = cl.returns_conn or _audit_lambda_body(cl.node, cl.dflt_conn, cl.dflt_der)
+                            cl.returns_conn = cl.returns_conn or _audit_lambda_body(cl.node, cl.dflt_conn, cl.dflt_der, cl.dflt_origins)
                             if cl.name is not None and named_closures.get(cl.name) is cl and cl.returns_conn:
                                 conn_derived.add(cl.name); callables.pop(cl.name, None); _mark_outer_der(cl.name)
                         else:
@@ -2499,10 +2785,14 @@ class _FactorFileAuditor:
                     _merge([snap, s_body, s_else] if conditional else [s_body, s_else])
                     return
                 if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
-                    saved = {n: (n in connections, n in conn_derived, instances.get(n), callables.get(n)) for g in node.generators for n in _iter_assigned_names(g.target)}
+                    saved = {
+                        n: (n in connections, n in conn_derived, instances.get(n), callables.get(n), set(sym_origins[n]) if n in sym_origins else None)
+                        for g in node.generators for n in _iter_assigned_names(g.target)
+                    }
                     for idx, g in enumerate(node.generators):
                         _walk(g.iter, conditional=conditional or idx > 0)
-                        _walk(g.target, conditional=True); _track_binding(g.target, g.iter)
+                        elem_os = _eval_origins(g.iter, iter_elems=True)
+                        _walk(g.target, conditional=True); _track_binding(g.target, g.iter, value_origins=elem_os)
                         for cond in g.ifs:
                             _walk(cond, conditional=True)
                     for sub in ((node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,)):
@@ -2512,11 +2802,11 @@ class _FactorFileAuditor:
                 if isinstance(node, ast.Lambda):
                     for d in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
                         _walk(d, conditional=conditional)
-                    d_conn, d_der = _default_conn_sets(node.args)
+                    d_conn, d_der, d_orig = _default_arg_state(node.args)
                     free_v = _collect_scope_info([ast.Return(value=node.body)], _fn_params(node.args))[2]
-                    sig, ret = _closure_sig(free_v), _audit_lambda_body(node, d_conn, d_der)
+                    sig, ret = _closure_sig(free_v), _audit_lambda_body(node, d_conn, d_der, d_orig)
                     if (existing := closure_by_node.get(id(node))) is None:
-                        cl = _LocalClosure(node, None, free_v, d_conn, d_der, sig, set(), set(), ret)
+                        cl = _LocalClosure(node, None, free_v, d_conn, d_der, d_orig, sig, set(), set(), defaultdict(set), ret)
                         closure_by_node[id(node)] = cl; local_closures.append(cl)
                     else:
                         existing.last_sig, existing.returns_conn = sig, existing.returns_conn or ret
@@ -2524,6 +2814,8 @@ class _FactorFileAuditor:
                 if isinstance(node, ast.Subscript):
                     _walk(node.value, conditional=conditional); _walk(node.slice, conditional=conditional)
                     if isinstance(node.ctx, ast.Load):
+                        if (mod_dicts := [o for o in _eval_origins(node.value) if o.kind == "module_dict"]) and _const_str(node.slice, static_consts) is None:
+                            self._dyn(node.lineno, f"unresolved dynamic symbol lookup on {mod_dicts[0].ref or 'module'}.__dict__")
                         _audit_subscript_read(node)
                     return
                 if isinstance(node, ast.Call):
@@ -2535,14 +2827,44 @@ class _FactorFileAuditor:
                         func = func.value
                     if isinstance(func, ast.Name) and (called_cl := named_closures.get(func.id)) is not None:
                         _converge_closures()
-                        _apply_outer_writes(called_cl.outer_conn, called_cl.outer_der)
+                        _apply_outer_writes(called_cl.outer_conn, called_cl.outer_der, called_cl.outer_origins)
                         if called_cl.returns_conn:
                             conn_derived.add(func.id); callables.pop(func.id, None)
                     if isinstance(func, ast.Attribute) and func.attr == "get" and isinstance(func.value, ast.Name) and func.value.id in aliases and node.args:
                         self._check_panel_col(key, node.lineno, assigned_cols) if (key := _const_str(node.args[0], consts)) is not None else self._dyn(node.lineno, f"dynamic column reference on {func.value.id}.get(...)")
+                    callee_origins = _eval_origins(func)
                     handled, eff_name, b_attr, target = False, None, None, None
-                    if isinstance(func, ast.Name) and func.id == "getattr" and len(node.args) >= 2 and _is_conn(node.args[0]):
-                        handled = _const_str(node.args[1], consts) in _SAFE_CONN_ATTRS
+
+                    # 1. Reflection & dynamic module/dict lookup boundaries
+                    if any(o.kind == "imported" and o.path is None and o.ref == "builtins.getattr" for o in callee_origins):
+                        if len(node.args) >= 2 and _is_conn(node.args[0]):
+                            handled = _const_str(node.args[1], static_consts) in _SAFE_CONN_ATTRS
+                        elif len(node.args) >= 2:
+                            sensitive = [
+                                o for o in _eval_origins(node.args[0])
+                                if o.kind in ("imported", "dynamic_module", "external_source") or (o.kind == "instance" and o.ref in _EXTERNAL_INSTANCE_TYPES)
+                            ]
+                            if sensitive and _const_str(node.args[1], static_consts) is None:
+                                self._dyn(node.lineno, f"unresolved dynamic attribute access on {sensitive[0].ref or 'module'}"); return
+                            handled = not (_call_has_conn(node) or _has_conn(func))
+                    elif isinstance(func, ast.Attribute) and func.attr == "get" and any(o.kind == "module_dict" for o in _eval_origins(func.value)):
+                        if not node.args or _const_str(node.args[0], static_consts) is None:
+                            self._dyn(node.lineno, "unresolved dynamic symbol lookup on module __dict__")
+                        return
+                    elif any(o.kind == "imported" and o.path is None and o.ref in ("importlib.import_module", "builtins.__import__") for o in callee_origins):
+                        pos_a, kw_a, unr = _resolve_call_args(node, static_consts)
+                        arg0 = pos_a[0] if pos_a else kw_a.get("name")
+                        if unr or arg0 is None or _const_str(arg0, static_consts) is None:
+                            self._dyn(node.lineno, "unresolved data source from dynamic import")
+                        return
+                    elif any(o.kind == "dynamic_module" for o in callee_origins):
+                        if any(
+                            not o.ref or "." not in o.ref or _external_reader(o.ref) or o.ref in _PANDAS_SQL_DISPATCH
+                            or (tail := o.ref.rpartition(".")[2]) in _CONNECTION_SQL or tail.startswith(("read_", "scan_", "from_"))
+                            for o in callee_origins if o.kind == "dynamic_module"
+                        ):
+                            self._dyn(node.lineno, "unresolved data source from dynamic import")
+                        return
                     elif isinstance(func, ast.Attribute) and _is_conn(func.value):
                         eff_name = _CONNECTION_SQL.get(func.attr)
                         handled = eff_name is not None
@@ -2561,59 +2883,55 @@ class _FactorFileAuditor:
                             key = ast.unparse(recv)
                             target = f"{instances.get(key, key)}.{func.attr}"
 
+                    # 2. Flow-sensitive imported / external / local-module origins
+                    if not handled:
+                        ext_reported = False
+                        for o in sorted(callee_origins, key=lambda x: (x.kind, x.ref, str(x.path or ""))):
+                            if o.kind == "imported" and o.path is not None:
+                                source, owner, method = self.modules.resolve_symbol(o.path, o.ref)
+                                if owner and not method:
+                                    method = next((m for m in owner.body if isinstance(m, _METHOD) and m.name == "__init__"), None)
+                                if method:
+                                    self.pending.append((source, owner, method)); handled = True
+                                elif source is not None and source != self.path and not owner:
+                                    self._dyn(node.lineno, f"unresolved local helper {target or o.ref}()"); handled = True
+                            elif o.kind == "imported" and o.path is None:
+                                external, origin, attr = o.ref, *o.ref.rpartition(".")[0::2]
+                                api = _PANDAS_SQL_DISPATCH.get(external)
+                                if api == "read_sql_table":
+                                    self._unsupported_read_sql_table(node.lineno); return
+                                if api:
+                                    args, kw, _ = _resolve_call_args(node, consts)
+                                    con = args[1] if len(args) > 1 else kw.get("con")
+                                    if con is None or not _is_conn(con):
+                                        self._external_source(node.lineno, f"pandas.{api}") if isinstance(con, ast.Constant) and isinstance(con.value, str) else self._dyn(node.lineno, f"unresolved data source for pandas.{api}")
+                                        return
+                                    eff_name, handled = api, True
+                                elif _external_reader(external):
+                                    self._external_source(node.lineno, external); return
+                                elif attr == "query" and origin in {"pandas.DataFrame", "pandas.Series"}:
+                                    handled = True
+                                elif attr in _CONNECTION_SQL:
+                                    self._dyn(node.lineno, f"unresolved data source for {target or external}()"); return
+                                elif _call_has_conn(node):
+                                    self._dyn(node.lineno, f"unresolved imported helper {target or external}()"); return
+                            elif o.kind == "external_source":
+                                ext_reported = True
+                        if ext_reported and not handled:
+                            return
+
+                    # 3. Known DataFrame .query() and same-file local symbol resolution
+                    if not handled and isinstance(func, ast.Attribute) and func.attr == "query":
+                        recv_os = _eval_origins(func.value)
+                        if recv_os and all(ro.kind == "dataframe" or (ro.kind == "instance" and ro.ref in ("pandas.DataFrame", "pandas.Series")) for ro in recv_os):
+                            return
+
                     if target and not handled:
-                        source, owner, method = self.modules.resolve(self.path, target, imports)
+                        source, owner, method = self.modules.resolve_symbol(self.path, target)
                         if owner and not method:
                             method = next((m for m in owner.body if isinstance(m, _METHOD) and m.name == "__init__"), None)
                         if method:
                             self.pending.append((source, owner, method)); handled = True
-                        elif source is not None and source != self.path and not owner:
-                            self._dyn(node.lineno, f"unresolved local helper {target}()"); handled = True
-                        else:
-                            external = self.modules.external_name(target, imports)
-                            root, dot, suffix = target.partition(".")
-                            if not external and root not in local_bound and root not in module_names:
-                                external = _IMPLICIT_IMPORTS.get(root, root) + dot + suffix
-                            api = _PANDAS_SQL_DISPATCH.get(external)
-                            origin, _, attr = (external or target).rpartition(".")
-                            if api == "read_sql_table":
-                                self._unsupported_read_sql_table(node.lineno)
-                                return
-                            if api:
-                                args, kw, _ = _resolve_call_args(node, consts)
-                                con = args[1] if len(args) > 1 else kw.get("con")
-                                if con is None or not _is_conn(con):
-                                    if isinstance(con, ast.Constant) and isinstance(con.value, str):
-                                        self._external_source(node.lineno, f"pandas.{api}")
-                                    else:
-                                        self._dyn(node.lineno, f"unresolved data source for pandas.{api}")
-                                    return
-                                eff_name, handled = api, True
-                            elif _external_reader(external):
-                                self._external_source(node.lineno, external)
-                                return
-                            elif attr == "query" and (
-                                origin in {"pandas.DataFrame", "pandas.Series"} or origin in aliases
-                                or isinstance(func, ast.Attribute) and _is_dataframe_expr(func.value, aliases, masks)
-                            ):
-                                return
-                            elif origin in {"importlib.import_module", "__import__", "builtins.__import__"} and (
-                                attr.startswith(("read_", "scan_", "from_")) or attr in {
-                                    "execute", "sql", "query", "connect", "create_engine", "dataset",
-                                    "load", "loadtxt", "genfromtxt", "open",
-                                }
-                            ):
-                                self._dyn(node.lineno, "unresolved data source from dynamic import")
-                                return
-                            elif origin in {"duckdb.connect", "sqlite3.connect", "sqlalchemy.create_engine"}:
-                                # The constructor was already reported, including in a with statement.
-                                return
-                            elif source is None and _call_has_conn(node):
-                                self._dyn(node.lineno, f"unresolved imported helper {target}()")
-                                return
-                            elif source is None and attr in _CONNECTION_SQL:
-                                self._dyn(node.lineno, f"unresolved data source for {target}()")
-                                return
 
                     if not handled:
                         if b_attr in _DATA_METHODS - _SQL_CALLS:
@@ -2640,18 +2958,30 @@ class _FactorFileAuditor:
         def _audit_stmts(stmts: list[ast.stmt]) -> None:
             nonlocal returns_conn
             for stmt in stmts:
-                if isinstance(stmt, ast.Assign):
-                    _audit_expr(stmt.value)
+                if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                    _apply_import(stmt)
+                elif isinstance(stmt, ast.Delete):
                     for t in stmt.targets:
                         _audit_expr(t)
-                        _track_binding(t, stmt.value)
+                        if isinstance(t, ast.Name):
+                            connections.discard(t.id); conn_derived.discard(t.id)
+                            instances.pop(t.id, None); callables.pop(t.id, None); named_closures.pop(t.id, None)
+                            sym_origins[t.id] = {_UNBOUND_ORIGIN}
+                elif isinstance(stmt, ast.Assign):
+                    _audit_expr(stmt.value)
+                    rhs_os = _eval_origins(stmt.value)
+                    for t in stmt.targets:
+                        _audit_expr(t)
+                        _track_binding(t, stmt.value, value_origins=rhs_os)
                         _register_assigned(t)
                 elif isinstance(stmt, ast.AnnAssign):
+                    rhs_os = None
                     if stmt.value is not None:
                         _audit_expr(stmt.value)
+                        rhs_os = _eval_origins(stmt.value)
                     _audit_expr(stmt.target)
                     if stmt.value is not None:
-                        _track_binding(stmt.target, stmt.value)
+                        _track_binding(stmt.target, stmt.value, value_origins=rhs_os)
                         _register_assigned(stmt.target)
                 elif isinstance(stmt, ast.AugAssign):
                     _audit_expr(stmt.value)
@@ -2665,9 +2995,13 @@ class _FactorFileAuditor:
                     _run_branches([stmt.body, stmt.orelse], isolate_assigned=True)
                 elif isinstance(stmt, (ast.For, ast.AsyncFor)):
                     _audit_expr(stmt.iter)
+                    pre = _snap()
+                    elem_os = _eval_origins(stmt.iter, iter_elems=True)
                     _audit_expr(stmt.target)
-                    _track_binding(stmt.target, stmt.iter)
-                    _run_branches([stmt.body, stmt.orelse], include_pre=True)
+                    _track_binding(stmt.target, stmt.iter, value_origins=elem_os)
+                    _audit_stmts(stmt.body); s_body = _snap()
+                    _restore(pre); _audit_stmts(stmt.orelse)
+                    _merge([pre, s_body, _snap()])
                 elif isinstance(stmt, ast.While):
                     _audit_expr(stmt.test)
                     _run_branches([stmt.body, stmt.orelse], include_pre=True)
@@ -2679,19 +3013,20 @@ class _FactorFileAuditor:
                             _track_binding(item.optional_vars, item.context_expr)
                     _audit_stmts(stmt.body)
                 elif isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)):
-                    _run_branches([stmt.body + stmt.orelse, *(h.body for h in stmt.handlers)])
+                    _run_branches([stmt.body + stmt.orelse, *(h.body for h in stmt.handlers)], handler_names=[None, *(h.name for h in stmt.handlers)])
                     _audit_stmts(stmt.finalbody)
                 elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
                     _audit_expr(stmt.subject)
-                    snap, subj_is_conn, subj_has_conn = _snap(), _is_conn(stmt.subject), _has_conn(stmt.subject)
+                    snap, subj_has_conn, subj_os = _snap(), _has_conn(stmt.subject), _eval_origins(stmt.subject)
                     states = [snap]
                     for c in stmt.cases:
                         _restore(snap)
-                        if hasattr(ast, "MatchAs") and isinstance(c.pattern, ast.MatchAs) and c.pattern.pattern is None and c.pattern.name is not None and subj_is_conn:
-                            _track_binding(ast.Name(id=c.pattern.name, ctx=ast.Store()), stmt.subject)
+                        if hasattr(ast, "MatchAs") and isinstance(c.pattern, ast.MatchAs) and c.pattern.pattern is None and c.pattern.name is not None:
+                            _track_binding(ast.Name(id=c.pattern.name, ctx=ast.Store()), stmt.subject, value_origins=subj_os)
                         else:
                             for mn in _iter_match_names(c.pattern):
                                 connections.discard(mn); instances.pop(mn, None); callables.pop(mn, None); named_closures.pop(mn, None)
+                                sym_origins[mn] = {_LOCAL_ORIGIN}
                                 _set_conn_derived(mn, subj_has_conn)
                                 if subj_has_conn:
                                     _mark_outer_der(mn)
@@ -2703,10 +3038,11 @@ class _FactorFileAuditor:
                 elif isinstance(stmt, _METHOD):
                     for expr in (*stmt.decorator_list, *stmt.args.defaults, *(d for d in stmt.args.kw_defaults if d is not None)):
                         _audit_expr(expr)
-                    d_conn, d_der = _default_conn_sets(stmt.args)
+                    d_conn, d_der, d_orig = _default_arg_state(stmt.args)
                     free_v = _collect_scope_info(stmt.body, _fn_params(stmt.args))[2]
                     connections.discard(stmt.name); instances.pop(stmt.name, None); callables.pop(stmt.name, None); conn_derived.discard(stmt.name)
-                    cl = _LocalClosure(stmt, stmt.name, free_v, d_conn, d_der, _closure_sig(free_v), set(), set())
+                    sym_origins[stmt.name] = {_LOCAL_ORIGIN}
+                    cl = _LocalClosure(stmt, stmt.name, free_v, d_conn, d_der, d_orig, _closure_sig(free_v), set(), set(), defaultdict(set))
                     closure_by_node[id(stmt)] = cl; local_closures.append(cl); named_closures[stmt.name] = cl
                     _audit_def_closure(cl)
                 elif isinstance(stmt, ast.Return):
@@ -2718,7 +3054,7 @@ class _FactorFileAuditor:
 
         _audit_stmts(fn.body)
         _converge_closures()
-        return returns_conn, self_conn_attrs, self_conn_derived, outer_conn_writes, outer_der_writes
+        return returns_conn, self_conn_attrs, self_conn_derived, outer_conn_writes, outer_der_writes, dict(outer_origin_writes)
 
     def audit_tree(self, tree: ast.Module, path: Path, root: Path) -> bool:
         self.modules = _LocalModules(tree, path, root)

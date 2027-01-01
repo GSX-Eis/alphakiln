@@ -3159,3 +3159,251 @@ def test_instance_connection_origin(tmp_path: Path, value: str, expected: str, i
     if expected == "blocked":
         assert rec["reason"].startswith("[dynamic_unresolved]")
         assert rec["evidence"][0]["line"] == (3 if init_first else 2)
+
+
+# ---------------------------------------------------------------------------
+# NERE-3885 (#16 / #17, D6=A): flow-sensitive origin tracking, reflection & I/O
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("source", "expected_verdict", "expected_substr"),
+    [
+        # #16: post-call rebinding, dead branch, branch merge, comprehension & closure isolation
+        pytest.param(
+            "class F(FactorBase):\n"
+            "    def calculate_factor(self, data):\n"
+            "        df = pd.read_csv('a.csv')\n"
+            "        pd = df\n"
+            "        return pd\n",
+            "blocked", "external_data_source", id="nere3885_post_call_rebind_implicit_pd",
+        ),
+        pytest.param(
+            "import pandas as pd\n"
+            "class F(FactorBase):\n"
+            "    def calculate_factor(self, data):\n"
+            "        df = pd.read_csv('a.csv')\n"
+            "        pd = df\n"
+            "        return pd\n",
+            "blocked", "external_data_source", id="nere3885_post_call_rebind_explicit_pd",
+        ),
+        pytest.param(
+            "import pandas as pd\n"
+            "class F(FactorBase):\n"
+            "    def calculate_factor(self, data):\n"
+            "        if False:\n"
+            "            pd = None\n"
+            "        return pd.read_csv('a.csv')\n",
+            "blocked", "external_data_source", id="nere3885_dead_branch_rebind_explicit_pd",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n"
+            "    def calculate_factor(self, data):\n"
+            "        if False:\n"
+            "            pd = None\n"
+            "        return pd.read_csv('a.csv')\n",
+            "blocked", "external_data_source", id="nere3885_dead_branch_rebind_implicit_pd",
+        ),
+        pytest.param(
+            "from duckdb import sql as q\n"
+            "class F(FactorBase):\n"
+            "    def calculate_factor(self, data):\n"
+            "        r = q('SELECT 1')\n"
+            "        q = r\n"
+            "        return q\n",
+            "blocked", "external_data_source", id="nere3885_duckdb_sql_alias_post_rebind_module",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n"
+            "    def calculate_factor(self, data):\n"
+            "        from duckdb import sql as q\n"
+            "        r = q('SELECT 1')\n"
+            "        q = r\n"
+            "        return q\n",
+            "blocked", "external_data_source", id="nere3885_duckdb_sql_alias_post_rebind_local",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n"
+            "    def calculate_factor(self, data, flag=False):\n"
+            "        if flag:\n"
+            "            import duckdb as d\n"
+            "        else:\n"
+            "            d = data\n"
+            "        return d.sql('SELECT 1')\n",
+            "blocked", "external_data_source", id="nere3885_branch_merged_local_import",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n"
+            "    def calculate_factor(self, data, flag=False):\n"
+            "        if flag:\n"
+            "            c = self.conn\n"
+            "        else:\n"
+            "            c = factory()\n"
+            f"        return c.execute({_NATIVE_SQL!r})\n",
+            "blocked", "[dynamic_unresolved]", id="nere3885_branch_merged_conn_loses_trust",
+        ),
+        pytest.param(
+            "import pandas as pd\n"
+            "class F(FactorBase):\n"
+            "    def calculate_factor(self, data):\n"
+            "        xs = [pd.mean() for pd in [data['close']]]\n"
+            "        return pd.read_csv('a.csv')\n",
+            "blocked", "external_data_source", id="nere3885_comp_scope_restores_outer_import",
+        ),
+        pytest.param(
+            "import pandas as pd\n"
+            "class F(FactorBase):\n"
+            "    def calculate_factor(self, data):\n"
+            "        f = pd.read_csv\n"
+            "        pd = data\n"
+            "        return f('a.csv')\n",
+            "blocked", "external_data_source", id="nere3885_alias_retains_origin_after_rebind",
+        ),
+        pytest.param(
+            "import pandas as pd\n"
+            "class F(FactorBase):\n"
+            "    def calculate_factor(self, data):\n"
+            "        for m in [pd]:\n"
+            "            m.read_csv('a.csv')\n"
+            "        return data['close']\n",
+            "blocked", "external_data_source", id="nere3885_for_iter_propagates_module_origin",
+        ),
+        pytest.param(
+            "import pandas as pd\n"
+            "class F(FactorBase):\n"
+            "    def calculate_factor(self, data):\n"
+            "        for pd in []:\n"
+            "            pass\n"
+            "        return pd.read_csv('a.csv')\n",
+            "blocked", "external_data_source", id="nere3885_dead_for_loop_preserves_outer_import",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n"
+            "    def calculate_factor(self, data):\n"
+            "        def helper():\n"
+            "            return mod.read_csv('a.csv')\n"
+            "        import pandas as mod\n"
+            "        return helper()\n",
+            "blocked", "external_data_source", id="nere3885_late_bound_closure_local_import",
+        ),
+        pytest.param(
+            "try:\n"
+            "    import duckdb\n"
+            "except ImportError:\n"
+            "    duckdb = None\n"
+            "class F(FactorBase):\n"
+            "    def load(self):\n"
+            "        return duckdb.sql('SELECT 1')\n",
+            "blocked", "external_data_source", id="nere3885_module_try_except_import",
+        ),
+        # #16 zero false positives: parameter shadowing, local rebind, comprehension & safe merge
+        pytest.param(
+            "import pandas as pd\n"
+            "def compute(pd):\n"
+            "    return pd.mean()\n"
+            "class F(FactorBase):\n"
+            "    def calculate_factor(self, data):\n"
+            "        return compute(data['close'])\n",
+            "native", "", id="nere3885_pos_param_shadows_pd_native",
+        ),
+        pytest.param(
+            "import pandas as pd\n"
+            "class F(FactorBase):\n"
+            "    def calculate_factor(self, data):\n"
+            "        pd = data\n"
+            "        return pd['close'].rolling(5).mean()\n",
+            "native", "", id="nere3885_pos_local_rebind_df_native",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n"
+            "    def calculate_factor(self, data):\n"
+            "        from duckdb import sql as q\n"
+            "        q = data\n"
+            "        return q['close'].mean()\n",
+            "native", "", id="nere3885_pos_rebind_after_import_native",
+        ),
+        pytest.param(
+            "import pandas as pd\n"
+            "class F(FactorBase):\n"
+            "    def calculate_factor(self, data):\n"
+            "        xs = [pd.mean() for pd in [data['close']]]\n"
+            "        fn = lambda pd: pd.mean()\n"
+            "        return fn(data['close']) + xs[0]\n",
+            "native", "", id="nere3885_pos_comp_and_lambda_shadow_native",
+        ),
+        pytest.param(
+            "class F(FactorBase):\n"
+            "    def calculate_factor(self, data, flag=False):\n"
+            "        if flag:\n"
+            "            c = self.conn\n"
+            "        else:\n"
+            "            c = self.db_connection\n"
+            f"        return c.execute({_NATIVE_SQL!r})\n",
+            "native", "", id="nere3885_pos_both_branches_managed_conn_native",
+        ),
+    ],
+)
+def test_nere3885_flow_sensitive_origin_tracking(
+    tmp_path: Path, source: str, expected_verdict: str, expected_substr: str,
+) -> None:
+    """NERE-3885 #16: flow-sensitive scope origins block rebind/dead-branch bypasses without shadowing FPs."""
+    path = tmp_path / "flow_factor.py"
+    path.write_text(source, encoding="utf-8")
+    rec, _ = scan_file(path, root_dir=tmp_path)
+    assert rec is not None and rec["verdict"] == expected_verdict, rec
+    if expected_substr:
+        assert expected_substr in rec["reason"], rec
+    else:
+        assert rec["reason"] == "" and rec["evidence"] == []
+
+
+@pytest.mark.parametrize(
+    ("imports", "body", "expected_verdict", "expected_substr"),
+    [
+        # #17: dynamic reflection & module dict lookups
+        pytest.param("import duckdb", "getattr(duckdb, 'read_csv')('a.csv')", "blocked", "external_data_source", id="nere3885_getattr_duckdb_read_csv"),
+        pytest.param("import duckdb", "getattr(duckdb, 'sql')('SELECT 1')", "blocked", "external_data_source", id="nere3885_getattr_duckdb_sql"),
+        pytest.param("import duckdb", "fn = getattr(duckdb, 'read_' + 'csv'); fn('a.csv')", "blocked", "external_data_source", id="nere3885_getattr_duckdb_const_concat"),
+        pytest.param("import duckdb", "getattr(duckdb, dyn_attr)('a.csv')", "blocked", "[dynamic_unresolved]", id="nere3885_getattr_duckdb_dynamic_attr"),
+        pytest.param("import pandas as pd", "fn = getattr(pd, dyn_attr); fn('a.csv')", "blocked", "[dynamic_unresolved]", id="nere3885_getattr_pd_dynamic_attr"),
+        pytest.param("import builtins", "builtins.__dict__['open']('a.csv')", "blocked", "external_data_source", id="nere3885_builtins_dict_open"),
+        pytest.param("", "builtins.__dict__['open']('a.csv')", "blocked", "external_data_source", id="nere3885_builtins_dict_open_implicit"),
+        pytest.param("import builtins", "builtins.__dict__.get('open')('a.csv')", "blocked", "external_data_source", id="nere3885_builtins_dict_get_open"),
+        pytest.param("import builtins", "builtins.__dict__[dyn_attr]('a.csv')", "blocked", "[dynamic_unresolved]", id="nere3885_builtins_dict_dynamic_key"),
+        pytest.param("import duckdb", "vars(duckdb)['sql']('SELECT 1')", "blocked", "external_data_source", id="nere3885_vars_duckdb_sql"),
+        pytest.param("import importlib", "importlib.import_module('urllib.request').urlopen('https://example.com')", "blocked", "[dynamic_unresolved]", id="nere3885_importlib_urlopen"),
+        pytest.param("import importlib", "importlib.import_module(dyn_attr).read()", "blocked", "[dynamic_unresolved]", id="nere3885_importlib_dynamic_mod"),
+        # #17: expanded external file/DB/network I/O readers
+        pytest.param("import pyarrow.feather", "pyarrow.feather.read_feather('a.feather')", "blocked", "external_data_source", id="nere3885_pyarrow_feather_dotted"),
+        pytest.param("from pyarrow.feather import read_feather", "read_feather('a.feather')", "blocked", "external_data_source", id="nere3885_pyarrow_feather_from"),
+        pytest.param("import io", "io.FileIO('a.bin')", "blocked", "external_data_source", id="nere3885_io_fileio"),
+        pytest.param("import h5py", "h5py.File('a.h5')", "blocked", "external_data_source", id="nere3885_h5py_file"),
+        pytest.param("import scipy.io", "scipy.io.loadmat('a.mat')", "blocked", "external_data_source", id="nere3885_scipy_io_loadmat"),
+        pytest.param("import dask.dataframe as dd", "dd.read_parquet('a.parquet')", "blocked", "external_data_source", id="nere3885_dask_read_parquet"),
+        pytest.param("import dask.dataframe", "dask.dataframe.read_csv('a.csv')", "blocked", "external_data_source", id="nere3885_dask_read_csv_dotted"),
+        pytest.param("import urllib.request", "urllib.request.urlopen('https://example.com')", "blocked", "external_data_source", id="nere3885_urllib_urlopen"),
+        pytest.param("import requests", "requests.get('https://example.com')", "blocked", "external_data_source", id="nere3885_requests_get"),
+        pytest.param("import requests", "s = requests.Session(); s.post('https://example.com')", "blocked", "external_data_source", id="nere3885_requests_session"),
+        pytest.param("import http.client", "http.client.HTTPSConnection('example.com')", "blocked", "external_data_source", id="nere3885_http_client"),
+        pytest.param("import socket", "socket.create_connection(('example.com', 80))", "blocked", "external_data_source", id="nere3885_socket_create_connection"),
+        # #17 zero false positives (D6=A): normal object getattr & in-memory helpers stay native
+        pytest.param("", "w = getattr(cfg, 'window', 20); return data['close'].rolling(w).mean()", "native", "", id="nere3885_pos_getattr_cfg_const_native"),
+        pytest.param("", "w = getattr(cfg, dyn_attr, 20); return data['close'].rolling(w).mean()", "native", "", id="nere3885_pos_getattr_cfg_dyn_native"),
+        pytest.param("import pandas as pd", "return getattr(pd, 'DataFrame')({'x': [1]}).query('x > 0')", "native", "", id="nere3885_pos_getattr_pd_dataframe_native"),
+        pytest.param("import io", "return io.BytesIO(b'abc')", "native", "", id="nere3885_pos_io_bytesio_native"),
+    ],
+)
+def test_nere3885_reflection_and_external_io(
+    tmp_path: Path, imports: str, body: str, expected_verdict: str, expected_substr: str,
+) -> None:
+    """NERE-3885 #17 (D6=A): classify static reflection & expanded I/O while keeping object getattr native."""
+    path = tmp_path / "io_factor.py"
+    path.write_text(
+        f"{imports}\nclass F(FactorBase):\n"
+        f"    def calculate_factor(self, data, cfg=None, dyn_attr='x'):\n        {body}\n",
+        encoding="utf-8",
+    )
+    rec, _ = scan_file(path, root_dir=tmp_path)
+    assert rec is not None and rec["verdict"] == expected_verdict, rec
+    if expected_substr:
+        assert expected_substr in rec["reason"], rec
+    else:
+        assert rec["reason"] == "" and rec["evidence"] == []
