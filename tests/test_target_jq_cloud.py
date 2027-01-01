@@ -1794,3 +1794,68 @@ def test_py36_ambiguous_conditional_alias_diagnostics_parity(tmp_path, capsys):
     assert not ok_issues
     assert "Union[1, 2]" not in ok_fixed
     assert _parse_py36(ok_fixed, "ok.py", compiled=True)["passed"]
+
+
+@pytest.mark.parametrize(
+    ("case_id", "src", "expect_ambig_line"),
+    [
+        (
+            "r1_p1_2_rebind_before_raise_in_try",
+            "from typing import Literal, Optional\n"
+            "Hint = Optional\n"
+            "try:\n"
+            "    Hint = Literal\n"
+            "    raise RuntimeError\n"
+            "except RuntimeError:\n"
+            "    def probe() -> Hint[1 | 2]: return 3\n",
+            None,
+        ),
+        (
+            "r1_p1_2_may_raise_before_and_after_rebind",
+            "from typing import Literal, Optional\n"
+            "Hint = Optional\n"
+            "def step(): pass\n"
+            "try:\n"
+            "    step()\n"
+            "    Hint = Literal\n"
+            "    raise RuntimeError\n"
+            "except RuntimeError:\n"
+            "    def probe() -> Hint[1 | 2]: return 3\n",
+            9,
+        ),
+        (
+            "r1_p1_2_conditional_rebind_before_raise",
+            "from typing import Literal, Optional\n"
+            "Hint = Optional\n"
+            "flag = True\n"
+            "try:\n"
+            "    if flag:\n"
+            "        Hint = Literal\n"
+            "        raise RuntimeError\n"
+            "except RuntimeError:\n"
+            "    def probe() -> Hint[1 | 2]: return 3\n",
+            9,
+        ),
+    ],
+)
+def test_py36_tracks_rebinding_before_exception(case_id, src, expect_ambig_line):
+    """NERE-3977 Gate 1 R1 P1-2 (I5): except handlers see bindings before reachable exception edges and fail closed on ambiguity."""
+    from typing import get_args
+    from targets.jq_cloud._build.py36_compat import apply_py36_fixes
+    from targets.jq_cloud._build.virtual_cloud_check import _parse_py36
+
+    emitted, issues = apply_py36_fixes(src)
+    if expect_ambig_line is not None:
+        assert any(
+            f"line {expect_ambig_line}:" in item and "ambiguous annotation alias 'Hint'" in item
+            for item in issues
+        ), (case_id, issues)
+        assert "Union[1, 2]" not in emitted, case_id
+        vc = _parse_py36(src, f"{case_id}.py", compiled=True)
+        assert not vc["passed"] and f"line {expect_ambig_line}:" in vc["reason"], vc
+        return
+    assert not issues, (case_id, issues)
+    assert _parse_py36(emitted, f"{case_id}.py", compiled=True)["passed"]
+    ns = {}
+    exec(compile(emitted, "<case>", "exec", dont_inherit=True), ns)
+    assert get_args(ns["probe"].__annotations__["return"]) == (3,), case_id

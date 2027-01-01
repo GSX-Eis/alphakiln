@@ -348,7 +348,12 @@ def _rewrite_aliases_in_tree(
                     if not _suite_terminates(h.body): live.append(h_st)
                 post = _join_alias_states(live) if live else h_base
                 if stmt.finalbody:
-                    stmt.finalbody = _rw_suite(stmt.finalbody, post, non_class_state, cap_shadowed, in_class=in_class)
+                    try_stmts = [*stmt.body, *stmt.orelse, *(s for h in stmt.handlers for s in h.body)]
+                    h_names = {h.name for h in stmt.handlers if h.name}
+                    f_base = state.copy(); f_base.mark_ambiguous(_dirty_roots(try_stmts, state, h_names))
+                    f_state = _join_alias_states([*live, f_base]) if live else f_base
+                    stmt.finalbody = _rw_suite(stmt.finalbody, f_state, non_class_state, cap_shadowed, in_class=in_class)
+                    post = f_state
                 state.assign_from(post)
             elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
                 stmt.subject = _rw(stmt.subject, state, nc, cap_shadowed)

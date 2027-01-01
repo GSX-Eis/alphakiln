@@ -309,15 +309,40 @@ def _walk_scoped_annotations(tree: ast.AST, callback: Callable[[ast.AST, str, _S
                     frame.merge({shim[0]}, {shim[0]: shim[1]}, set())
                     frame.available_now.add(shim[0]); frame.defined_later.discard(shim[0])
                     continue
-                branches = [_visit_branch([*stmt.body, *stmt.orelse], frame.copy(), seq_shadow=seq_shadow)]
+                outer_view = _resolve_scope(frames[:-1])
+                compound_cf = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, *try_types, *(c for c in (getattr(ast, "Match", None),) if c))
+                t_frame, exc_states, fell_through = frame.copy(), [], True
+                for sub in stmt.body:
+                    avail = outer_view.available_now | t_frame.available_now
+                    infallible = isinstance(sub, ast.Pass) or (
+                        isinstance(sub, ast.Assign) and all(isinstance(t, ast.Name) for t in sub.targets)
+                        and (isinstance(sub.value, ast.Constant) or (isinstance(sub.value, ast.Name) and sub.value.id in avail))
+                    )
+                    if not infallible:
+                        exc_states.append(t_frame.copy())
+                    _visit_branch([sub], t_frame, seq_shadow=seq_shadow)
+                    if isinstance(sub, compound_cf):
+                        exc_states.append(t_frame.copy())
+                    if isinstance(sub, ast.Raise):
+                        fell_through = False
+                        break
+                branches = []
+                if fell_through:
+                    if stmt.orelse:
+                        _visit_branch(stmt.orelse, t_frame, seq_shadow=seq_shadow)
+                    branches.append(t_frame)
+                exc_entry = _join_scope_frames(exc_states, outer_view) if exc_states else frame.copy()
                 for h in stmt.handlers:
-                    hf = frame.copy()
+                    hf = exc_entry.copy()
                     if h.name:
                         hf.merge({h.name}, {h.name: "value"}, set()); hf.available_now.add(h.name); hf.defined_later.discard(h.name)
                     branches.append(_visit_branch(h.body, hf, seq_shadow=seq_shadow))
-                frame.assign_from(_join_scope_frames(branches, _resolve_scope(frames[:-1])))
+                if branches:
+                    frame.assign_from(_join_scope_frames(branches, outer_view))
                 if stmt.finalbody:
-                    _visit(stmt.finalbody, frame, seq_shadow=seq_shadow)
+                    f_frame = _join_scope_frames([*branches, exc_entry], outer_view) if branches else exc_entry.copy()
+                    _visit_branch(stmt.finalbody, f_frame, seq_shadow=seq_shadow)
+                    frame.assign_from(f_frame)
             elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
                 bf = frame.copy()
                 if isinstance(stmt, (ast.For, ast.AsyncFor)):

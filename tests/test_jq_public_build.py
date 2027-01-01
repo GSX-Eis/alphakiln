@@ -1849,6 +1849,27 @@ def test_bundle_cross_factor_import_alias_conflict_and_same_origin_parity(tmp_pa
             None,
             'factor_dependency_module_ref_unsupported',
         ),
+        (
+            'r1_p1_1_early_return_rebind_entering_finally',
+            'class F:\n    def run(self, x, flag):\n        from factors._shared import dep as d\n        class Local:\n            @staticmethod\n            def calc(v): return v * 2\n        try:\n            if flag:\n                d = Local\n                return 0\n        finally:\n            return d.calc(x)\n',
+            (7, True),
+            None,
+            'factor_dependency_module_ref_unsupported',
+        ),
+        (
+            'r1_p1_1_early_return_import_entering_finally',
+            'class F:\n    def run(self, x, flag):\n        class Local:\n            @staticmethod\n            def calc(v): return v * 2\n        d = Local\n        try:\n            if flag:\n                from factors._shared import dep as d\n                return 0\n        finally:\n            return d.calc(x)\n',
+            (7, True),
+            None,
+            'factor_dependency_module_ref_unsupported',
+        ),
+        (
+            'r1_p1_1_try_untouched_alias_in_finally_ok',
+            'class F:\n    def run(self, x):\n        from factors._shared import dep as d\n        try:\n            y = x + 1\n        finally:\n            return d.calc(y)\n',
+            (7,),
+            13,
+            None,
+        ),
     ],
 )
 def test_inliner_function_local_rebind_with_factor_module_import(
