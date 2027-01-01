@@ -993,6 +993,7 @@ def test_cloud_legacy_runtime_config_is_thread_isolated():
     from concurrent.futures import ThreadPoolExecutor
     from targets.jq_cloud._build.assembler import compose_adapter_block
 
+
     def legacy_import(name, *args, **kwargs):
         if name == "contextvars":
             raise ImportError(name)
@@ -1399,3 +1400,182 @@ def test_py36_ast_bundle_numerical_parity_i5(tmp_path, cloud_bundle):
     pd.testing.assert_frame_equal(bundle_alpha.calculate_factor(frames), expected_frame, check_exact=True)
     assert bundle_alpha._probe_values([10, 20], None) == (7, "list[int]", "x.to_numpy() kind='stable'", 2)
     assert get_args(ns["Alpha"]._probe_literal.__annotations__["return"]) == (3,)
+
+
+@pytest.mark.parametrize("qualified", [False, True])
+def test_py36_special_forms_load_without_modern_stdlib_typing(qualified):
+    import builtins
+    import types
+    import typing
+    from targets.jq_cloud._build.py36_compat import apply_py36_fixes
+
+    legacy = types.ModuleType('typing')
+    legacy.__dict__.update({k: v for k, v in vars(typing).items()
+                            if k not in {'Literal', 'Annotated'}})
+
+    def legacy_import(name, *args, **kwargs):
+        return legacy if name == 'typing' else builtins.__import__(name, *args, **kwargs)
+
+    fixed, issues = apply_py36_fixes(
+        'import typing as t\ndef f(x: t.Annotated[list[int], 1 | 2]) -> t.Literal[1 | 2]: return 3\n'
+        if qualified else
+        'from typing import Literal, Annotated\n'
+        'def f(x: Annotated[list[int], 1 | 2]) -> Literal[1 | 2]: return 3\n'
+    )
+    assert not issues
+    ns = {'__name__': 'case', '__builtins__': dict(vars(builtins), __import__=legacy_import)}
+    exec(compile(fixed, '<case>', 'exec', dont_inherit=True), ns)
+    assert typing.get_args(ns['f'].__annotations__['return']) == (3,)
+    assert ns['f'].__annotations__['x'].__metadata__ == (3,)
+    assert ns['f'].__annotations__['x'].__origin__ == typing.List[int]
+    # Also exercise the 3.6 branch where types.GenericAlias does not exist.
+    def old_import(name, *args, **kwargs):
+        return SimpleNamespace(SimpleNamespace=SimpleNamespace) if name == 'types' else legacy_import(name, *args, **kwargs)
+
+    ns = {'__name__': 'case', '__builtins__': dict(vars(builtins), __import__=old_import)}
+    exec(compile(fixed, '<case>', 'exec', dont_inherit=True), ns)
+    assert ns['f'].__annotations__['return'].__args__ == (3,)
+    assert ns['f'].__annotations__['x'].__metadata__ == (3,)
+
+
+@pytest.mark.parametrize("entry", ["cli", "bundle"])
+def test_combined_future_survives_cli_and_bundle(tmp_path, cloud_bundle, entry):
+    from targets.jq_cloud._build.compiler_pipeline import build_jq_strategy_main
+
+    _, _, files, requirements, _ = cloud_bundle
+    files['alpha'].write_text(
+        'from __future__ import division, annotations\n'
+        'from utils.factor_base import FactorBase\n'
+        'class Alpha(FactorBase):\n'
+        '    required_fields = ["close"]\n'
+        '    def clone(self) -> Alpha: return self\n'
+        '    def calculate_factor(self, frame): return frame\n', encoding='utf-8',
+    )
+    files['beta'].write_text('from __future__ import division\n' + files['beta'].read_text())
+    if entry == "cli":
+        path = tmp_path / "cli.py"
+        assert build_jq_strategy_main([
+            "--public", "--factor-files", str(files["alpha"]), "--requirements",
+            str(requirements), "--freq", "daily", "--out", str(path),
+        ]) == 0
+    else:
+        bundle = tmp_path / "cloud"
+        _export(JqCloudTarget(), cloud_bundle, bundle)
+        path = bundle / STRATEGY_FILENAME
+    code = path.read_text(encoding="utf-8")
+    compile(code, str(path), "exec", dont_inherit=True)
+    assert code.count("from __future__ import division") == 1
+    assert ast.unparse(ast.parse(code).body[1]) == "from __future__ import division"
+
+
+def test_py36_typing_alias_avoids_nested_import_binding():
+    from typing import List
+    from targets.jq_cloud._build.py36_compat import apply_py36_fixes
+
+    fixed, issues = apply_py36_fixes(
+        'import typing as _jq_py36_typing\n'
+        'def outer():\n'
+        '    import math as _jq_py36_typing\n'
+        '    def f(x: list[int]): return x\n'
+        '    return f\n'
+    )
+    assert not issues
+    ns = {}
+    exec(compile(fixed, '<case>', 'exec', dont_inherit=True), ns)
+    assert ns['outer']().__annotations__['x'] == List[int]
+
+
+def test_py36_annotations_resolve_bindings_at_the_signature():
+    from typing import List, get_args
+    from targets.jq_cloud._build.py36_compat import apply_py36_fixes
+
+    fixed, issues = apply_py36_fixes(
+        'from typing import Literal\n'
+        'def early(x: list[int]) -> Literal[1 | 2]: return 3\n'
+        'list = [0, 0, 0, 42]\n'
+        'Literal = [7]\n'
+        'def late(x: list[1 | 2]): return x\n'
+    )
+    assert not issues
+    ns = {}
+    exec(compile(fixed, '<case>', 'exec', dont_inherit=True), ns)
+    assert ns['early'].__annotations__['x'] == List[int]
+    assert get_args(ns['early'].__annotations__['return']) == (3,)
+    assert ns['late'].__annotations__['x'] == 42
+    from targets.jq_cloud._build.virtual_cloud_check import inspect_candidate_source
+    assert all(check["passed"] for check in inspect_candidate_source(fixed, "bindings.py"))
+
+
+@pytest.mark.parametrize(("form", "args"), [("Annotated", "int, tag"), ("Literal", "tag | 1")])
+def test_py36_rejects_unavailable_deferred_metadata(form, args):
+    from targets.jq_cloud._build.py36_compat import apply_py36_fixes
+
+    _, issues = apply_py36_fixes(
+        'from __future__ import annotations\n'
+        f'from typing import {form}\n'
+        f'def f(x: {form}[{args}]): return x\n'
+        'tag = 3\n'
+    )
+    assert any('line 3' in issue and 'tag' in issue for issue in issues)
+
+
+def test_py36_pandas_lowering_preserves_results_and_call_order():
+    import pandas as pd
+    from targets.jq_cloud._build.py36_compat import apply_py36_fixes
+
+    source = '''def label(kind): return kind
+def probe(series):
+    state = [float]
+    def flag():
+        state[0] = int
+        return False
+    return series.to_numpy(copy=flag(), dtype=state[0]).tolist(), label(kind = 'stable')
+'''
+    fixed, issues = apply_py36_fixes(source)
+    assert not issues
+    src, compiled = {}, {}
+    for code, ns in ((source, src), (fixed, compiled)):
+        exec(compile(code, '<case>', 'exec', dont_inherit=True), ns)
+    series = pd.Series([1.5])
+    assert src['probe'](series) == compiled['probe'](series) == ([1], 'stable')
+
+
+def test_py36_diagnostic_locates_original_factor_line(tmp_path, cloud_bundle, capsys):
+    from targets.jq_cloud._build.compiler_pipeline import build_jq_strategy_main
+
+    _, _, files, requirements, _ = cloud_bundle
+    src = files['alpha']
+    text = '# filler\n' * 4 + (
+        'from utils.factor_base import FactorBase\n'
+        'class Alpha(FactorBase):\n'
+        '    required_fields = ["close"]\n'
+        '    def calculate_factor(self, frame): return frame\n'
+        '    def bad(self, x, /, *, y): return x + y\n'
+    )
+    src.write_text(text, encoding='utf-8')
+    assert build_jq_strategy_main([
+        '--public', '--factor-files', str(src), '--requirements', str(requirements),
+        '--freq', 'daily', '--out', str(tmp_path / 'cli.py'),
+    ]) == 1
+    expected = f'({src.name}): line 9:'
+    assert expected in capsys.readouterr().err
+    with pytest.raises(DeployTargetError, match='line 9') as error:
+        _export(JqCloudTarget(), cloud_bundle, tmp_path / 'cloud')
+    assert expected in str(error.value)
+
+
+def test_py36_typing_alias_shared_by_factor_blocks(tmp_path, cloud_bundle):
+    from typing import List
+
+    _, _, files, _, _ = cloud_bundle
+    alpha, beta = files["alpha"], files["beta"]
+    alpha.write_text(alpha.read_text() + (
+        "    def probe(self):\n"
+        "        def f(x: list[int]): return x\n"
+        "        return f.__annotations__['x']\n"
+    ))
+    beta.write_text("import math as _jq_py36_typing\n" + beta.read_text())
+    out = tmp_path / "shared"
+    _export(JqCloudTarget(), cloud_bundle, out)
+    ns = execute_bundle_candidate((out / STRATEGY_FILENAME).read_text(), STRATEGY_FILENAME)
+    assert ns["Alpha"].probe(None) == List[int]

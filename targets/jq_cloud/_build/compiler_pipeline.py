@@ -1702,6 +1702,8 @@ def select_and_prepare_factors(specs: List[Dict[str, Any]], selected: Optional[L
         if sp['class_name'] not in want:
             continue
         code = read_source(sp['module_file'])
+        # Diagnose the original file before inlining and unparsing discard its line numbers.
+        ensure_py36_compatibility(code, source_label=Path(sp['module_file']).name)
         # Phase 1: inline factors.* dependencies and strip utils.* imports
         repo_root = Path(__file__).resolve().parents[3]
         code = inline_factors_imports(code, repo_root, included_paths=set(), allowed_paths=allowed_paths)

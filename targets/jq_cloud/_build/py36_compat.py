@@ -303,7 +303,9 @@ def _rewrite_pandas_compat_tree(tree: ast.AST, *, rewrite_sort: bool, rewrite_nu
         def visit_Call(self, node: ast.Call) -> ast.AST:
             nonlocal changed
             self.generic_visit(node)
-            if rewrite_sort:
+            if rewrite_sort and isinstance(node.func, ast.Attribute) and node.func.attr in {
+                "sort_values", "sort_index", "sort", "argsort",
+            }:
                 for kw in node.keywords:
                     if kw.arg == "kind" and isinstance(kw.value, ast.Constant) and type(kw.value.value) is str and kw.value.value == "stable":
                         kw.value, changed = ast.copy_location(ast.Constant(value="mergesort"), kw.value), True
@@ -314,16 +316,17 @@ def _rewrite_pandas_compat_tree(tree: ast.AST, *, rewrite_sort: bool, rewrite_nu
             params = dict(zip(("dtype", "copy"), node.args))
             if any(kw.arg in params or kw.arg is None for kw in node.keywords):
                 return node
-            params.update({kw.arg: kw.value for kw in node.keywords if kw.arg is not None})
-            dtype_expr = None if isinstance(params.get("dtype"), ast.Constant) and params["dtype"].value is None else params.get("dtype")
-            copy_expr = params.get("copy")
-            vals = ast.copy_location(ast.Attribute(value=node.func.value, attr="values", ctx=ast.Load()), node.func)
-            if dtype_expr is not None:
-                changed = True
-                return ast.copy_location(ast.Call(func=ast.Attribute(value=vals, attr="astype", ctx=ast.Load()), args=[dtype_expr], keywords=[ast.keyword(arg="copy", value=copy_expr)] if copy_expr is not None else []), node)
-            if copy_expr is None or (isinstance(copy_expr, ast.Constant) and type(copy_expr.value) is bool):
-                changed = True
-                return ast.copy_location(ast.Call(func=ast.Attribute(value=vals, attr="copy", ctx=ast.Load()), args=[], keywords=[]), node) if (copy_expr is not None and copy_expr.value) else vals
+            changed = True
+            if not node.args and not node.keywords:
+                return ast.copy_location(ast.Attribute(value=node.func.value, attr="values", ctx=ast.Load()), node)
+            # Bind the receiver and arguments once in source order before reading values.
+            convert = ast.parse(
+                "lambda obj, dtype=None, copy=False: obj.values.astype(dtype, copy=copy) "
+                "if dtype is not None else (obj.values.copy() if copy else obj.values)",
+                mode="eval",
+            ).body
+            node.args.insert(0, node.func.value)
+            node.func = convert
             return node
 
     _PandasTransformer().visit(tree)
