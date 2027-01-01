@@ -58,15 +58,22 @@ def _is_tc_guard(test: ast.expr, tm: Set[str]) -> bool:
     )
 
 
-def _collect_bindings(stmts: Iterable[ast.stmt], tm_hint: Optional[Set[str]] = None, *, include_tc: bool = False) -> Tuple[Set[str], Dict[str, str], Set[str]]:
+def _collect_bindings(stmts: Iterable[ast.stmt], tm_hint: Optional[Set[str]] = None, *, include_tc: bool = False, visible: Optional[_ScopeFrame] = None) -> Tuple[Set[str], Dict[str, str], Set[str]]:
     frame, hint = _ScopeFrame(), set(tm_hint or ())
 
     def _add(name: str) -> None:
         frame.bound.add(name); frame.symbols.pop(name, None); frame.typing_modules.discard(name)
 
+    def binding(name: str) -> Optional[str]:
+        if name in frame.bound or visible is None:
+            return frame.symbols.get(name)
+        return visible.symbols.get(name)
+
     def _walk(node: ast.AST) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             _add(node.name)
+            if isinstance(node, ast.ClassDef):
+                frame.symbols[node.name] = "type"
             return
         if isinstance(node, (ast.Lambda, ast.comprehension)) or (isinstance(node, ast.AnnAssign) and node.value is None):
             return
@@ -82,8 +89,23 @@ def _collect_bindings(stmts: Iterable[ast.stmt], tm_hint: Optional[Set[str]] = N
                     _add(local)
                     if isinstance(node, ast.Import) and a.name in _TYPING_MODULES and (a.asname or "." not in a.name):
                         frame.typing_modules.add(local)
-                    elif isinstance(node, ast.ImportFrom) and node.level == 0 and mod in _TYPING_MODULES and a.name in _SPECIAL_FORMS:
                         frame.symbols[local] = a.name
+                    elif isinstance(node, ast.ImportFrom) and node.level == 0 and mod in _TYPING_MODULES:
+                        frame.symbols[local] = a.name if a.name in _SPECIAL_FORMS else "type"
+            return
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            value = node.value
+            kind = binding(value.id) if isinstance(value, ast.Name) else None
+            if isinstance(value, ast.Attribute) and isinstance(value.value, ast.Name):
+                if binding(value.value.id) in _TYPING_MODULES:
+                    kind = value.attr if value.attr in _SPECIAL_FORMS else "type"
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                _walk(target)
+                if isinstance(target, ast.Name) and kind:
+                    frame.symbols[target.id] = kind
+                    if kind in _TYPING_MODULES:
+                        frame.typing_modules.add(target.id)
             return
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
             _add(node.id)
@@ -149,7 +171,7 @@ def _walk_scoped_annotations(tree: ast.AST, callback: Callable[[ast.AST, str, _S
                         callback(arg, "annotation", outer)
                 if stmt.returns is not None:
                     callback(stmt, "returns", outer)
-                fn_b, fn_ts, fn_tm = _collect_bindings(stmt.body)
+                fn_b, fn_ts, fn_tm = _collect_bindings(stmt.body, visible=outer)
                 params = {a.arg for a in all_args}
                 frames.append(_ScopeFrame(fn_b | params, {k: v for k, v in fn_ts.items() if k not in params}, fn_tm - params, False, set(params), set(fn_b)))
                 _visit(stmt.body, frames[-1], seq_shadow=False)
@@ -165,7 +187,8 @@ def _walk_scoped_annotations(tree: ast.AST, callback: Callable[[ast.AST, str, _S
                 )
                 for blk in blocks:
                     _visit(blk, frame, seq_shadow=seq_shadow)
-            b, ts, tm = _collect_bindings([stmt], frame.typing_modules)
+            visible = _resolve_scope(frames) if isinstance(stmt, (ast.Assign, ast.AnnAssign)) else frame
+            b, ts, tm = _collect_bindings([stmt], frame.typing_modules, visible=visible)
             if seq_shadow:
                 frame.merge(b, ts, tm)
             frame.available_now.update(b)
@@ -226,7 +249,9 @@ def _rewrite_annotations_in_tree(tree: ast.Module, *, rewrite_pep585: bool, rewr
             nonlocal changed, used_typing
             if isinstance(expr, ast.Subscript):
                 kind = _special_form_kind(expr.value, view)
-                if kind in _SPECIAL_FORMS and isinstance(expr.value, ast.Attribute) and rewrite_pep585 and rewrite_pep604:
+                if (kind in _SPECIAL_FORMS and isinstance(expr.value, ast.Attribute)
+                        and view.symbols.get(expr.value.value.id) == "typing"
+                        and rewrite_pep585 and rewrite_pep604):
                     _tx(expr.value, non_bare=True)
                     qualified[kind] = f"{alias}_{kind}"
                     expr.value = ast.copy_location(ast.Name(id=qualified[kind], ctx=ast.Load()), expr.value)
@@ -409,12 +434,13 @@ except ImportError:
     class {name}:
         def __getitem__(self, args):
             import types
+            from builtins import dict, tuple, type
             args = args if isinstance(args, tuple) else (args,)
             if {item.name == 'Annotated'}:
-                return types.SimpleNamespace(__origin__=args[0], __metadata__=args[1:], __args__=args[:1])
+                return type('Annotated', (), dict(__origin__=args[0], __metadata__=args[1:], __args__=args[:1]))
             if hasattr(types, 'GenericAlias'):
                 return types.GenericAlias(self, args)
-            return types.SimpleNamespace(__origin__=self, __args__=args)
+            return type('Literal', (), dict(__origin__=self, __args__=args))
     {name} = {name}()
 """).body)
             return result

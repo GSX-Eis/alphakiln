@@ -1435,6 +1435,8 @@ def test_py36_special_forms_load_without_modern_stdlib_typing(qualified):
     ns = {'__name__': 'case', '__builtins__': dict(vars(builtins), __import__=old_import)}
     exec(compile(fixed, '<case>', 'exec', dont_inherit=True), ns)
     assert ns['f'].__annotations__['return'].__args__ == (3,)
+    assert isinstance(ns['f'].__annotations__['return'], type)
+    assert isinstance(ns['f'].__annotations__['x'], type)
     assert ns['f'].__annotations__['x'].__metadata__ == (3,)
 
 
@@ -1545,7 +1547,7 @@ def test_py36_diagnostic_locates_original_factor_line(tmp_path, cloud_bundle, ca
 
     _, _, files, requirements, _ = cloud_bundle
     src = files['alpha']
-    text = '# filler\n' * 4 + (
+    text = '@staticmethod\ndef test_helper(x, /): return x\n' + '# filler\n' * 2 + (
         'from utils.factor_base import FactorBase\n'
         'class Alpha(FactorBase):\n'
         '    required_fields = ["close"]\n'
@@ -1579,3 +1581,71 @@ def test_py36_typing_alias_shared_by_factor_blocks(tmp_path, cloud_bundle):
     _export(JqCloudTarget(), cloud_bundle, out)
     ns = execute_bundle_candidate((out / STRATEGY_FILENAME).read_text(), STRATEGY_FILENAME)
     assert ns["Alpha"].probe(None) == List[int]
+
+
+@pytest.mark.parametrize("bindings", [
+    "from typing import List\nAlias = List",
+    "import typing as t\nAlias = t.List",
+    "from typing import List as L\nFirst = L\nAlias = First",
+])
+def test_py36_preserves_type_context_through_list_alias(bindings):
+    from typing import List, Union
+    from targets.jq_cloud._build.py36_compat import apply_py36_fixes
+    from targets.jq_cloud._build.virtual_cloud_check import inspect_candidate_source
+
+    source = bindings + "\ndef f(x: Alias[int | str]): return x\n"
+    assert not inspect_candidate_source(source, "alias.py")[0]["passed"]
+    fixed, issues = apply_py36_fixes(source)
+    assert not issues
+    assert not any(isinstance(node, ast.BitOr) for node in ast.walk(ast.parse(fixed)))
+    assert all(check["passed"] for check in inspect_candidate_source(fixed, "alias.py"))
+    ns = {}
+    exec(compile(fixed, "<case>", "exec", dont_inherit=True), ns)
+    assert ns["f"].__annotations__["x"] == List[Union[int, str]]
+
+
+def test_py36_preserves_qualified_typing_extensions_literal():
+    import builtins
+    import types
+    import typing
+    from typing_extensions import Literal
+    from targets.jq_cloud._build.py36_compat import apply_py36_fixes
+
+    legacy = types.ModuleType('typing')
+    legacy.__dict__.update({k: v for k, v in vars(typing).items() if k != 'Literal'})
+
+    def old_import(name, *args, **kwargs):
+        if name == 'typing':
+            return legacy
+        if name == 'types':
+            return types.SimpleNamespace(SimpleNamespace=types.SimpleNamespace)
+        return builtins.__import__(name, *args, **kwargs)
+
+    code, issues = apply_py36_fixes(
+        'import typing_extensions as te\nfrom typing import Optional\n'
+        'def f() -> Optional[te.Literal[1 | 2]]: return 3\n',
+    )
+    assert not issues
+    ns = {'__name__': 'case', '__builtins__': dict(vars(builtins), __import__=old_import)}
+    exec(compile(code, '<case>', 'exec', dont_inherit=True), ns)
+    assert ns['f'].__annotations__['return'] == typing.Optional[Literal[3]]
+
+
+@pytest.mark.parametrize("entry", ["cli", "bundle"])
+def test_py36_ignores_unsupported_syntax_in_stripped_test_helper(tmp_path, cloud_bundle, entry):
+    from targets.jq_cloud._build.compiler_pipeline import build_jq_strategy_main
+
+    _, _, files, requirements, _ = cloud_bundle
+    src = files["alpha"]
+    text = src.read_text(encoding="utf-8")
+    src.write_text(text + "\ndef test_helper(x, /, *, y): return x + y\n", encoding="utf-8")
+    if entry == "cli":
+        out = tmp_path / "cli.py"
+        assert build_jq_strategy_main([
+            "--public", "--factor-files", str(src), "--requirements", str(requirements),
+            "--freq", "daily", "--out", str(out),
+        ]) == 0
+    else:
+        _export(JqCloudTarget(), cloud_bundle, tmp_path / "cloud")
+        out = tmp_path / "cloud" / STRATEGY_FILENAME
+    assert "test_helper" not in out.read_text(encoding="utf-8")

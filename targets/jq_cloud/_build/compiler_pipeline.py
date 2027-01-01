@@ -72,10 +72,11 @@ def strip_test_helpers(source_code: str) -> str:
     This avoids bundling heavy demo routines with prints that can break on py36 quoting.
     Criteria: test-prefixed functions or names containing 'synthetic'/'demo'.
     """
+    # Keep original diagnostic locations, including lines occupied by decorators.
+    lines = source_code.splitlines(keepends=True)
     try:
         tree = ast.parse(source_code)
-        new_body = []
-        for node in getattr(tree, 'body', []):
+        for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 lname = node.name.lower()
                 if (
@@ -83,17 +84,16 @@ def strip_test_helpers(source_code: str) -> str:
                     or 'synthetic' in lname
                     or 'demo' in lname
                 ):
-                    continue
-            new_body.append(node)
-        tree.body = new_body
-        ast.fix_missing_locations(tree)
-        try:
-            return ast.unparse(tree)
-        except Exception:
-            # If unparse unavailable, fall back to original
-            return source_code
-    except Exception:
+                    start = node.lineno - 1
+                    if node.decorator_list:
+                        start = node.decorator_list[0].lineno - 1
+                        while start and not lines[start].startswith("@"):
+                            start -= 1
+                    for index in range(start, node.end_lineno):
+                        lines[index] = "\n"
+    except SyntaxError:
         return source_code
+    return "".join(lines)
 
 
 def strip_prints_and_logger_calls(source_code: str) -> str:
@@ -1701,7 +1701,7 @@ def select_and_prepare_factors(specs: List[Dict[str, Any]], selected: Optional[L
     for sp in specs:
         if sp['class_name'] not in want:
             continue
-        code = read_source(sp['module_file'])
+        code = strip_test_helpers(read_source(sp['module_file']))
         # Diagnose the original file before inlining and unparsing discard its line numbers.
         ensure_py36_compatibility(code, source_label=Path(sp['module_file']).name)
         # Phase 1: inline factors.* dependencies and strip utils.* imports
