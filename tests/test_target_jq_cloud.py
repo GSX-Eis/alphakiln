@@ -1123,3 +1123,279 @@ def test_cloud_runtime_vs_local_adapter_parity_i1_i2_i5():
     assert fb_inst._get_cache_key(raw) is None
     assert fb_inst._load_from_cache("any-key") is None
     assert fb_inst._save_to_cache(out_cloud, "any-key") is None
+
+
+def test_py36_ast_preserves_values_strings_literal_annotated_and_shadowing():
+    """NERE-3891 Spec-First #1/#2 (I5): AST py36 lowering preserves values/strings/Literal/Annotated/shadowed builtins."""
+    from typing import get_args
+    from targets.jq_cloud._build.compiler_pipeline import normalize_indexers_in_fstring_expressions
+    from targets.jq_cloud._build.py36_compat import apply_py36_fixes
+    from targets.jq_cloud._build.virtual_cloud_check import inspect_candidate_source
+
+    # 1. Values, attribute access, strings, Literal[1 | 2], Annotated metadata, and pandas AST rewrites.
+    source = (
+        "from typing import Annotated, Literal, Optional\n"
+        "import numpy as np\n"
+        "import pandas as pd\n"
+        "class Box:\n"
+        "    list = [7]\n"
+        "def f() -> Literal[1 | 2]:\n"
+        "    return 3\n"
+        "def g(xs: list[int], opt: Annotated[list[int] | None, 1 | 2, [0][0]]) -> Optional[tuple[int, str, str]]:\n"
+        "    df = pd.DataFrame({'a': [2.0, 1.0]}).sort_values('a', kind='stable')\n"
+        "    arr = df['a'].to_numpy(dtype=np.dtype('float64'), copy=True)\n"
+        "    assert arr.tolist() == [1.0, 2.0]\n"
+        "    return (Box().list[0], 'list[int]', \"x.to_numpy() kind='stable'\")\n"
+    )
+    fixed, issues = apply_py36_fixes(source)
+    assert issues == []
+    ast.parse(fixed, feature_version=(3, 6))
+    assert all(c["passed"] for c in inspect_candidate_source(fixed, "literal_annotated.py"))
+    ns: dict = {}
+    exec(compile(fixed, "<py36_test>", "exec", dont_inherit=True), ns)
+    assert get_args(ns["f"].__annotations__["return"]) == (3,)
+    assert ns["g"].__annotations__["opt"].__metadata__ == (3, 0)
+    assert ns["g"]([1], None) == (7, "list[int]", "x.to_numpy() kind='stable'")
+    assert "kind='mergesort'" in fixed or 'kind="mergesort"' in fixed
+    assert ".values.astype(" in fixed
+
+    # 2. Unrewritten Annotated type-arg BitOr still rejected by virtual_cloud_check; metadata BitOr allowed.
+    bad_ann = "from typing import Annotated\ndef h(x: Annotated[int | str, 1 | 2]) -> int:\n    return 1\n"
+    bad_checks = [c for c in inspect_candidate_source(bad_ann, "bad_ann.py") if not c["passed"]]
+    assert len(bad_checks) == 1 and "PEP 604" in bad_checks[0]["reason"]
+    ok_ann = "from typing import Annotated\ndef h(x: Annotated[int, 1 | 2]) -> int:\n    return x\n"
+    assert all(c["passed"] for c in inspect_candidate_source(ok_ann, "ok_ann.py"))
+
+    # 3. Shadowed builtin `list` is never rewritten to typing.List.
+    shadowed = "list = [42]\ndef peek(x: list[0]) -> int:\n    return x\n"
+    shadowed_fixed, shadowed_issues = apply_py36_fixes(shadowed)
+    assert shadowed_issues == [] and "_jq_py36_typing" not in shadowed_fixed
+    sh_ns: dict = {}
+    exec(compile(shadowed_fixed, "<py36_shadowed>", "exec", dont_inherit=True), sh_ns)
+    assert sh_ns["peek"].__annotations__["x"] == 42
+
+    # 4. Standalone fragment with existing `from typing import Optional` + user `List` and alias collisions.
+    collision = (
+        "from typing import Optional\n"
+        "from builtins import len as List\n"
+        "_jq_py36_typing = 100\n"
+        "_jq_pep604_union = 23\n"
+        "def count(xs: list[int] | None) -> Optional[int]:\n"
+        "    return List(xs) if xs is not None else _jq_py36_typing + _jq_pep604_union\n"
+    )
+    col_fixed, col_issues = apply_py36_fixes(collision)
+    assert col_issues == [] and "_jq_py36_typing_1" in col_fixed
+    col_ns: dict = {}
+    exec(compile(col_fixed, "<py36_collision>", "exec", dont_inherit=True), col_ns)
+    assert col_ns["count"]([1, 2, 3]) == 3
+    assert col_ns["count"](None) == 123
+
+    # 5. f-string quote normalizer leaves non-f-string literals on the same line untouched.
+    untouched = "msg = f'v={d[\"a\"]}' + \"keep['single']\""
+    assert normalize_indexers_in_fstring_expressions(untouched) == untouched
+    if sys.version_info >= (3, 12):
+        pep701 = "msg = f'v={d['a']}' + \"keep['single']\""
+        norm = normalize_indexers_in_fstring_expressions(pep701)
+        assert norm == untouched
+        ast.parse(norm, feature_version=(3, 6))
+
+
+def test_py36_future_annotations_boundary_and_virtual_cloud_check():
+    """NERE-3891 (I5): combined future imports, safe forward refs, and AST future detection."""
+    from targets.jq_cloud._build.py36_compat import apply_py36_fixes
+    from targets.jq_cloud._build.virtual_cloud_check import inspect_candidate_source
+
+    ok_src = (
+        "from __future__ import division, annotations\n"
+        "class Node:\n"
+        "    def clone(self) -> Node:\n"
+        "        return self\n"
+        "def make() -> list[Later] | None:\n"
+        "    return [Later()]\n"
+        "class Later:\n"
+        "    pass\n"
+    )
+    fixed, issues = apply_py36_fixes(ok_src)
+    assert issues == []
+    assert "from __future__ import division" in fixed
+    assert "annotations" not in fixed
+    ast.parse(fixed, feature_version=(3, 6))
+    ns: dict = {}
+    exec(compile(fixed, "<py36_future>", "exec", dont_inherit=True), ns)
+    assert isinstance(ns["Node"]().clone(), ns["Node"])
+    assert isinstance(ns["make"]()[0], ns["Later"])
+
+    # TYPE_CHECKING-only imports referenced in annotations fail with a located diagnostic.
+    tc_src = (
+        "from __future__ import annotations\n"
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    from collections import deque as SecretType\n"
+        "def _bad(x: SecretType) -> int:\n"
+        "    return 1\n"
+    )
+    _, tc_issues = apply_py36_fixes(tc_src)
+    assert tc_issues and "line 5" in tc_issues[0] and "SecretType" in tc_issues[0]
+
+    # String literal containing future import must not trip virtual_cloud_check; combined future import must fail.
+    assert all(c["passed"] for c in inspect_candidate_source('MSG = "from __future__ import annotations"\n', "str.py"))
+    comb_fail = [c for c in inspect_candidate_source("from __future__ import division, annotations\n", "comb.py") if not c["passed"]]
+    assert len(comb_fail) == 1 and "future annotations" in comb_fail[0]["reason"] and "line 1" in comb_fail[0]["reason"]
+
+
+@pytest.mark.parametrize(
+    ("case_id", "extra_code", "expected_fragment"),
+    [
+        ("posonly_kwonly", "def _bad(a, /, *, b):\n    return a + b\n", "positional-only"),
+        ("match_case", "def _bad(x):\n    match x:\n        case 1:\n            return 2\n    return 0\n", "match/case"),
+        ("walrus", "def _bad(xs):\n    if (n := len(xs)) > 0:\n        return n\n    return 0\n", ":="),
+        (
+            "deferred_unresolved_symbol",
+            "from __future__ import annotations\n"
+            "def _bad(x: UnresolvedType) -> int:\n    return 1\n",
+            "UnresolvedType",
+        ),
+        (
+            "deferred_complex_forward_ref",
+            "from __future__ import annotations\n"
+            "def _bad(x: LaterBox.Inner) -> int:\n    return 1\n"
+            "class LaterBox:\n    class Inner:\n        pass\n",
+            "LaterBox",
+        ),
+        pytest.param(
+            "type_alias_312",
+            "type NumList = list[int]\n",
+            "type alias",
+            marks=pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695 requires Python 3.12+"),
+        ),
+    ],
+)
+def test_py36_unsupported_syntax_diagnostics_parity_cli_and_bundle(
+    tmp_path, cloud_bundle, capsys, case_id, extra_code, expected_fragment
+):
+    """NERE-3891 Spec-First #3: CLI and Bundle emit consistent located diagnostics for unsupported 3.6 syntax."""
+    from targets.jq_cloud._build.compiler_pipeline import build_jq_strategy_main
+
+    _, _, files, requirements, _ = cloud_bundle
+    alpha_path = files["alpha"]
+    # Keep `from __future__` at module top if present in extra_code.
+    header, body = "", extra_code
+    if extra_code.startswith("from __future__"):
+        header, _, body = extra_code.partition("\n")
+        header += "\n"
+    alpha_path.write_text(
+        header + "from utils.factor_base import FactorBase\n" + body + "\n"
+        "class Alpha(FactorBase):\n"
+        "    required_fields = ['close']\n"
+        "    def calculate_factor(self, frame):\n"
+        "        return frame.pivot(index='date', columns='code', values='close') * 2\n",
+        encoding="utf-8",
+    )
+
+    cli_out = tmp_path / f"cli_{case_id}.py"
+    rc = build_jq_strategy_main([
+        "--public", "--factor-files", str(alpha_path),
+        "--requirements", str(requirements), "--freq", "daily", "--out", str(cli_out),
+    ])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert not cli_out.exists()
+    assert "py36_compat_unsupported" in captured.err
+    assert "line " in captured.err
+    assert expected_fragment in captured.err
+
+    with pytest.raises(DeployTargetError) as exc_info:
+        _export(JqCloudTarget(), cloud_bundle, tmp_path / f"bundle_{case_id}")
+    assert exc_info.value.code == TARGET_BUNDLE_INVALID
+    bundle_msg = str(exc_info.value)
+    assert "py36_compat_unsupported" in bundle_msg
+    assert "line " in bundle_msg
+    assert expected_fragment in bundle_msg
+
+
+def _write_py36_parity_alpha(path: Path) -> None:
+    path.write_text(
+        "from __future__ import annotations\n"
+        "from builtins import len as List\n"
+        "from typing import Annotated, Literal, Optional\n"
+        "import numpy as np\n"
+        "import pandas as pd\n"
+        "from utils.factor_base import FactorBase\n"
+        "class Box:\n"
+        "    list = [7]\n"
+        "class Alpha(FactorBase):\n"
+        "    required_fields = ['close']\n"
+        "    def _probe_literal(self) -> Literal[1 | 2]:\n"
+        "        return 3\n"
+        "    def _probe_values(self, xs: list[int] | None, meta: Annotated[list[int] | None, 1 | 2]) -> Optional[tuple[int, str, str, int]]:\n"
+        "        return (Box().list[0], 'list[int]', \"x.to_numpy() kind='stable'\", List(xs or []))\n"
+        "    def calculate_factor(self, frame: pd.DataFrame) -> pd.DataFrame:\n"
+        "        ordered = frame.sort_values(['date', 'code'], kind='stable')\n"
+        "        vals = ordered['close'].to_numpy(dtype=np.float64, copy=True)\n"
+        "        ordered = ordered.assign(close=vals)\n"
+        "        return ordered.pivot(index='date', columns='code', values='close') * 2\n",
+        encoding="utf-8",
+    )
+
+
+def test_py36_ast_cli_numerical_parity_i5(tmp_path, cloud_bundle, monkeypatch):
+    """NERE-3891 Spec-First #1/#2/#4 (I5): source factor and public CLI build match numerically bar-for-bar."""
+    import importlib.util
+    from typing import get_args
+    from targets.jq_cloud._build.compiler_pipeline import build_jq_strategy_main
+
+    _, _, files, requirements, frames = cloud_bundle
+    _write_py36_parity_alpha(files["alpha"])
+
+    src_spec = importlib.util.spec_from_file_location("src_alpha_i5", files["alpha"])
+    src_mod = importlib.util.module_from_spec(src_spec)
+    src_spec.loader.exec_module(src_mod)
+    source_alpha = src_mod.Alpha(None, "Alpha", "2023-03-01", "2023-03-01", stock_pool=STOCKS, pit_enabled=False)
+    expected_frame = source_alpha.calculate_factor(frames)
+    assert source_alpha._probe_values([10, 20], None) == (7, "list[int]", "x.to_numpy() kind='stable'", 2)
+
+    cli_out = tmp_path / "cli_alpha.py"
+    assert build_jq_strategy_main([
+        "--public", "--factor-files", str(files["alpha"]),
+        "--requirements", str(requirements), "--freq", "daily", "--out", str(cli_out),
+    ]) == 0
+    cli_code = cli_out.read_text(encoding="utf-8")
+    ast.parse(cli_code, feature_version=(3, 6))
+    for name in ("factor_base", "utils.factor_base", "jq_adapter", "utils.jq_adapter"):
+        monkeypatch.setitem(sys.modules, name, sys.modules.get(name))
+    cli_spec = importlib.util.spec_from_file_location("cli_alpha_i5", cli_out)
+    cli_mod = importlib.util.module_from_spec(cli_spec)
+    cli_spec.loader.exec_module(cli_mod)
+    cli_alpha = cli_mod.Alpha(None, "Alpha", "2023-03-01", "2023-03-01", stock_pool=STOCKS, pit_enabled=False)
+    pd.testing.assert_frame_equal(cli_alpha.calculate_factor(frames), expected_frame, check_exact=True)
+    assert cli_alpha._probe_values([10, 20], None) == (7, "list[int]", "x.to_numpy() kind='stable'", 2)
+    assert get_args(cli_mod.Alpha._probe_literal.__annotations__["return"]) == (3,)
+
+
+def test_py36_ast_bundle_numerical_parity_i5(tmp_path, cloud_bundle):
+    """NERE-3891 Spec-First #1/#2/#4 (I5): source factor and Bundle export match numerically bar-for-bar."""
+    import importlib.util
+    from typing import get_args
+
+    _, _, files, _, frames = cloud_bundle
+    _write_py36_parity_alpha(files["alpha"])
+
+    src_spec = importlib.util.spec_from_file_location("src_alpha_bundle_i5", files["alpha"])
+    src_mod = importlib.util.module_from_spec(src_spec)
+    src_spec.loader.exec_module(src_mod)
+    expected_frame = src_mod.Alpha(
+        None, "Alpha", "2023-03-01", "2023-03-01", stock_pool=STOCKS, pit_enabled=False
+    ).calculate_factor(frames)
+
+    bundle_dir_out = tmp_path / "bundle_out"
+    manifest = _export(JqCloudTarget(), cloud_bundle, bundle_dir_out)
+    bundle_code = (bundle_dir_out / STRATEGY_FILENAME).read_text(encoding="utf-8")
+    ast.parse(bundle_code, feature_version=(3, 6))
+    report = _verify(JqCloudTarget(), cloud_bundle, manifest)
+    assert report.passed, report.to_dict()
+    assert report.max_abs_diff == 0.0
+    ns = execute_bundle_candidate(bundle_code, STRATEGY_FILENAME)
+    bundle_alpha = ns["Alpha"](None, "Alpha", "2023-03-01", "2023-03-01", stock_pool=STOCKS, pit_enabled=False)
+    pd.testing.assert_frame_equal(bundle_alpha.calculate_factor(frames), expected_frame, check_exact=True)
+    assert bundle_alpha._probe_values([10, 20], None) == (7, "list[int]", "x.to_numpy() kind='stable'", 2)
+    assert get_args(ns["Alpha"]._probe_literal.__annotations__["return"]) == (3,)

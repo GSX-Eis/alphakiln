@@ -1,12 +1,14 @@
 import argparse
 import ast
+import io
 import json
 import math
 import re
 import symtable
 import sys
+import tokenize
 from pathlib import Path
-from typing import List, Dict, Any, Set, Optional
+from typing import List, Dict, Any, Set, Optional, Tuple
 
 _THIS_FILE = Path(__file__).resolve()
 _REPO_ROOT = _THIS_FILE.parents[3]
@@ -32,6 +34,7 @@ from targets.jq_cloud._build.numba_compat import (
     replace_decorators_with_conditional_jit,
 )
 from targets.jq_cloud._build.py36_compat import apply_py36_fixes
+from targets.jq_cloud._build.virtual_cloud_check import _parse_py36
 from targets.jq_cloud._build.assembler import (
     header_banner,
     compose_imports_block,
@@ -46,37 +49,22 @@ from targets.jq_cloud._build.ast_rewriter import rename_top_level_functions
 
 
 def validate_no_external_imports(code: str):
-    """
-    Performs a post-build check to ensure no forbidden external imports remain.
-    """
-    lines = code.split('\n')
-    forbidden_patterns = [
-        r'^\s*from\s+\.factors',
-        r'^\s*from\s+factors',
-        r'^\s*import\s+factors',
-        r'^\s*from\s+\.utils',
-        r'^\s*from\s+utils',
-        r'^\s*import\s+utils',
-        # Allow `from .dynamic_stock_pool ...` inside FactorBase's try/except block
-        r'^\s*from\s+\.dynamic_stock_pool'
-    ]
-    
-    errors = []
-    for i, line in enumerate(lines):
-        # Skip the one relative import we allow inside FactorBase
-        if 'from .dynamic_stock_pool' in line:
-            continue
-            
-        for pattern in forbidden_patterns:
-            if re.search(pattern, line):
-                errors.append(f"L{i+1}: {line.strip()}")
-                break # Move to next line once a match is found
-    
+    """Performs a post-build AST check to ensure no forbidden project imports remain."""
+    errors: List[str] = []
+    for node in ast.walk(ast.parse(code)):
+        if isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if node.level and mod in {"dynamic_stock_pool", "duckdb_adapter"}:
+                continue
+            if node.level or mod in {"factors", "utils"} or mod.startswith(("factors.", "utils.")):
+                errors.append(f"L{node.lineno}: from {'.' * node.level}{mod} import ...")
+        elif isinstance(node, ast.Import):
+            errors.extend(f"L{node.lineno}: import {a.name}" for a in node.names if a.name in {"factors", "utils"} or a.name.startswith(("factors.", "utils.")))
     if errors:
-        error_msg = "Build failed: The following external project imports were found in the bundled code.\n"
-        error_msg += "This indicates the import inliner or stripper failed.\n"
-        error_msg += "\n".join(errors)
-        raise RuntimeError(error_msg)
+        raise RuntimeError(
+            "Build failed: The following external project imports were found in the bundled code.\n"
+            "This indicates the import inliner or stripper failed.\n" + "\n".join(errors)
+        )
 
 
 def strip_test_helpers(source_code: str) -> str:
@@ -684,22 +672,42 @@ def neutralize_numba_decorators(source_code: str) -> str:
     return replace_decorators_with_conditional_jit(source_code)
 
 
-def ensure_py36_compatibility(source_code: str) -> str:
+def ensure_py36_compatibility(source_code: str, *, source_label: str = "") -> str:
     text, issues = apply_py36_fixes(source_code)
-    # We only log issues to stderr; do not fail build
-    for msg in issues:
-        print(f"[py36-compat] {msg}", file=sys.stderr)
+    if issues:
+        prefix = f" ({source_label})" if source_label else ""
+        raise ValueError(f"py36_compat_unsupported{prefix}: " + "; ".join(issues))
     return text
 
 
 def normalize_indexers_in_fstring_expressions(source_code: str) -> str:
-    lines = source_code.splitlines(keepends=True)
-    return ''.join(
-        re.sub(r"\['([^'\\\n]+)'\]", r'["\1"]', line)
-        if "f'" in line and '{' in line
-        else line
-        for line in lines
-    )
+    """Flip matching inner string-literal quotes inside single-line f-string ``{...}`` expressions."""
+    if not hasattr(tokenize, "FSTRING_START"):
+        return source_code
+    try:
+        if not any(isinstance(node, ast.JoinedStr) for node in ast.walk(ast.parse(source_code))):
+            return source_code
+        tokens = list(tokenize.generate_tokens(io.StringIO(source_code).readline))
+    except (SyntaxError, tokenize.TokenError):
+        return source_code
+    lines, stack, edits = source_code.splitlines(keepends=True), [], []
+    for tok in tokens:
+        if tok.type == tokenize.FSTRING_START:
+            q = tok.string[-3:] if tok.string.endswith(("'''", '"""')) else tok.string[-1:]
+            stack.append([q if len(q) == 1 else "", 0])
+        elif tok.type == tokenize.FSTRING_END and stack:
+            stack.pop()
+        elif stack and tok.type == tokenize.OP and tok.string in {"{", "}"}:
+            stack[-1][1] = max(0, stack[-1][1] + (1 if tok.string == "{" else -1))
+        elif stack and tok.type == tokenize.STRING and stack[-1][1] > 0:
+            outer = stack[-1][0]
+            if outer and tok.start[0] == tok.end[0] and len(tok.string) >= 2 and tok.string[0] == outer == tok.string[-1] and not tok.string.startswith(outer * 3):
+                inner, alt = tok.string[1:-1], ('"' if outer == "'" else "'")
+                if alt not in inner and "\\" not in inner and "\n" not in inner:
+                    edits.append((tok.start[0] - 1, tok.start[1], tok.end[1], f"{alt}{inner}{alt}"))
+    for line_idx, start_col, end_col, new_text in reversed(edits):
+        lines[line_idx] = lines[line_idx][:start_col] + new_text + lines[line_idx][end_col:]
+    return "".join(lines) if edits else source_code
 
 
 def lift_minimal_factor_base() -> str:
@@ -1712,7 +1720,7 @@ def select_and_prepare_factors(specs: List[Dict[str, Any]], selected: Optional[L
         # Normalize bracket indexer quotes to double quotes to avoid f-string outer-quote conflicts after AST unparse
         # Example: f'... {df["code"]} ...' stays valid even if outer string uses single quotes
         # Avoid naive global quote replacements that can corrupt f-strings
-        code = ensure_py36_compatibility(code)
+        code = ensure_py36_compatibility(code, source_label=sp['class_name'])
         chosen.append({
             'class_name': sp['class_name'],
             'code': code,
@@ -1832,7 +1840,7 @@ def render_single_file_strategy(context: Dict[str, Any], *, entry_block: Optiona
     parts: List[str] = []
     parts.append(header_banner(context.get("version", "1.0")))
     parts.append("")
-    parts.append(compose_imports_block(needs_typing=True))
+    parts.append(compose_imports_block(needs_typing=False))
     parts.append("")
     parts.append("# ---- conditional_jit ----")
     parts.append(gen_conditional_jit_snippet())
@@ -1893,6 +1901,9 @@ def compile_single_file_strategy(
     code = ensure_nonempty_blocks(code)
     code = inject_missing_passes(code)
     validate_no_external_imports(code)
+    py36_check = _parse_py36(code, "compiled_strategy", compiled=True)
+    if not py36_check["passed"]:
+        raise ValueError(f"py36_compat_unsupported: {py36_check['reason']}")
     return code
 
 

@@ -19,7 +19,10 @@ import types
 from pathlib import Path
 from typing import Any, Dict, List
 
-from targets.jq_cloud._build.py36_compat import annotation_fields
+from targets.jq_cloud._build.py36_compat import (
+    has_future_annotations,
+    iter_pep604_union_nodes,
+)
 
 
 def _check(name: str, passed: bool, reason: str = "") -> Dict[str, Any]:
@@ -27,24 +30,26 @@ def _check(name: str, passed: bool, reason: str = "") -> Dict[str, Any]:
 
 
 def _parse_py36(source: str, label: str, *, compiled: bool = False) -> Dict[str, Any]:
-    if "from __future__ import annotations" in source:
-        return _check(
-            "python36_syntax", False, f"{label}: future annotations require Python 3.7+"
-        )
     try:
         tree = ast.parse(source, filename=label, feature_version=(3, 6))
     except SyntaxError as exc:
         return _check(
             "python36_syntax", False, f"{label}: {exc.msg} (line {exc.lineno})"
         )
+    future_line = has_future_annotations(tree)
+    if future_line is not None:
+        return _check(
+            "python36_syntax",
+            False,
+            f"{label}: future annotations require Python 3.7+ (line {future_line})",
+        )
     if compiled:
-        for node, field in annotation_fields(tree):
-            for part in ast.walk(getattr(node, field)):
-                if isinstance(part, ast.BinOp) and isinstance(part.op, ast.BitOr):
-                    return _check(
-                        "python36_syntax", False,
-                        f"{label}: PEP 604 union in annotation requires Python 3.10+ (line {part.lineno})",
-                    )
+        for part in iter_pep604_union_nodes(tree):
+            return _check(
+                "python36_syntax",
+                False,
+                f"{label}: PEP 604 union in annotation requires Python 3.10+ (line {part.lineno})",
+            )
     return _check("python36_syntax", True)
 
 
@@ -92,7 +97,7 @@ def _load_bundle(source: str, label: str) -> Dict[str, Any]:
     sys.modules["jqfactor"] = jqfactor
     try:
         namespace: Dict[str, Any] = {"__name__": "__alignment_virtual_cloud__"}
-        exec(compile(source, label, "exec"), namespace, namespace)
+        exec(compile(source, label, "exec", dont_inherit=True), namespace, namespace)
     except Exception as exc:
         return _check("virtual_cloud_load", False, f"{type(exc).__name__}: {exc}")
     finally:
@@ -355,7 +360,7 @@ def execute_bundle_candidate(
 
     namespace = dict(api, __name__="__alignment_virtual_cloud__")
     namespace["__builtins__"] = dict(vars(builtins), __import__=virtual_import)
-    exec(compile(source, label, "exec"), namespace, namespace)
+    exec(compile(source, label, "exec", dont_inherit=True), namespace, namespace)
     return namespace
 
 
