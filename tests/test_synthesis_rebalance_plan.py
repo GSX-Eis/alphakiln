@@ -193,9 +193,11 @@ def test_loaded_config_reports_legacy_schedules_without_changing_outputs(
                 factor1_panel=None, rank_average_score=None, quality_score=None, candidate_is_rank_average=False,
                 random_seeds=0, rebalance_dates=list(dates[max(0, window_start - 1)::2]),
             )
+            # NERE-3883 / NERE-3972 (D2=A): benchmark_suite._CACHE_KEY_VERSION bumped 4 -> 5
+            # (equal-weight benchmark isolation); serialized cache payload diff is schema-only.
             frozen_digest = (
-                "ab39f9f5e32e0613667cf4c75e272a3ddbcef80b636f34d1e69958e65d9714ca" if window_start
-                else "de7c1a5df4bc92d79acbe178faf64d85b15ae81272ae720bf3789075dc1bdfc0"
+                "87abf760a23cbfd784ef7b9fa5fd55caa6570e0c0b5b1d6a99512ae02c42fdc1" if window_start
+                else "20e6b7013ee89e164de0a63c4482d0bac7ac623305dc19c7ab62a4c0b5d40c72"
             )
             assert cache_path.name == f"fixed_benchmark_{frozen_digest}.pkl"
         synth._execution_metrics = {"synthesis_diagnostics": []}

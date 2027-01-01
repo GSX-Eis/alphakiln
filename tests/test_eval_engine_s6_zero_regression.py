@@ -181,7 +181,10 @@ def test_joinquant_bundle_matches_stage6_sha256(tmp_path, monkeypatch):
     # (scripts/build_jq_strategy.py -> targets.jq_cloud.build_strategy).
     # NERE-3550: changes the S6a digest (b1831c84... -> e178d643...) solely through inlined
     # utils/strategy_kernel.py (_sanitize_nonfinite and _cast_float64_if_narrow in preprocess_series and bin_series).
-    assert sha256(artifact).hexdigest() == "e178d643908dd650be94be70b68d8de45bd98e2bcb6e129469700954f33ff127"
+    # NERE-3891 / NERE-3972 (D5=A): changes the S6a digest (e178d643... -> b6640ef2...) solely
+    # through AST-based py36_compat and compiler_pipeline header placement (preserves triple-quoted
+    # module docstring before FACTOR_REQUIREMENTS and omits unused top-level typing import).
+    assert sha256(artifact).hexdigest() == "b6640ef29166e362145d0a416d269e46e949b0f439bc216ce73b66168f885371"
 
 
 def test_daily_adapter_has_no_alphalens_import():

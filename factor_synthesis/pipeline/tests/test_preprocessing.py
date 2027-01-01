@@ -511,7 +511,7 @@ def test_helper_forwards_eps_and_preserves_policy(eps, rank, standardize):
     stub.TargetCSProcessor = Processor
     with patch.dict(sys.modules, {'factor_synthesis.qlib_adapter.processors': stub}):
         r = preprocessing_mod.apply_target_cs_preprocessing(y, False, rank, standardize, eps)
-    expected = preprocessing_mod._apply_target_cs_preprocessing_fallback(y, False, rank, standardize, eps, None).rename('LABEL0')
+    expected = preprocessing_mod._apply_target_cs_preprocessing_fallback(y, False, rank, standardize, eps, None)
     if not (rank or standardize):
         expected = y
     assert_series_equal(r, expected, check_exact=True)
