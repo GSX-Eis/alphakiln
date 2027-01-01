@@ -117,6 +117,7 @@ def _rebalance_sessions(
 
 def weekly_bar_rebalance_dates(
     bars: pd.DatetimeIndex, frequency: str, nth: int, calendar: CalendarSlot | None = None,
+    view: str = "ETH",
 ) -> list[pd.Timestamp]:
     """Number completed weekly bars before clipping to the available window."""
     if nth < 1:
@@ -125,7 +126,9 @@ def weekly_bar_rebalance_dates(
         return bars.tolist()
     grid = bars
     if calendar is not None:
-        grid = pd.DatetimeIndex(calendar.bar_grid("1w").timestamp_utc)
+        if view is None:
+            view = "ETH"
+        grid = pd.DatetimeIndex(calendar.bar_grid("1w", view=view).timestamp_utc)
         if bars.tz is None:
             grid = grid.tz_localize(None)
     months = grid.tz_localize(None).to_period("M")
@@ -136,7 +139,7 @@ def weekly_bar_rebalance_dates(
         clock = getattr(calendar, "default", calendar)
         covered = months < months[-1]
         if position[-1] < nth and isinstance(clock, SessionCalendar):
-            stop = clock.weekly_grid_stop_utc()
+            stop = clock.weekly_grid_stop_utc(view)
             if stop is not None:
                 covered |= months.end_time.tz_localize("UTC") < stop
         selected |= covered & ~months.duplicated(keep="last") & (position < nth)
