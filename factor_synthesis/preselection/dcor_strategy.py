@@ -48,7 +48,6 @@ class DCorPreSelectionStrategy(PreSelectionStrategy):
     """
     
     name = "dcor"
-    metric_keys = {"min_abs_dcor", "max_correlation"}
     extra_keys = {"parallel"}
     
     def select(self, X: pd.DataFrame, y: pd.Series) -> List[str]:

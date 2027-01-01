@@ -126,7 +126,6 @@ class DCorCVPreSelectionStrategy(PreSelectionStrategy):
     """
     
     name = "dcor_cv"
-    metric_keys = {"max_correlation"}
     extra_keys = {
         "parallel", "threshold_search_space", "cv_folds", "cv_metric", "cv_val_ratio",
         "cv_initial_train_ratio", "cv_holdout_ratio", "min_abs_metric",

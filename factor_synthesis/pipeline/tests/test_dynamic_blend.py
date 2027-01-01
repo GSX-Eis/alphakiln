@@ -107,6 +107,11 @@ class TestDynamicBlendConfig:
         with pytest.raises(ValueError, match="lookback_window must be >= 1"):
             DynamicBlendConfig(lookback_window=0)
     
+    @pytest.mark.parametrize("value", [True, np.bool_(True)])
+    def test_smoothing_scale_rejects_bool(self, value):
+        with pytest.raises(ValueError, match="smoothing_scale"):
+            DynamicBlendConfig(use_icir=True, smoothing_scale=value)
+
     def test_invalid_smoothing_scale(self):
         """Test that non-positive smoothing_scale raises error."""
         with pytest.raises(ValueError, match="smoothing_scale must be positive"):

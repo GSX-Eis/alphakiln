@@ -90,7 +90,9 @@ class DynamicBlendConfig:
         if self.lookback_window < 1:
             raise ValueError(f"lookback_window must be >= 1, got {self.lookback_window}")
         if self.smoothing_scale is not None and (
-            not np.isfinite(self.smoothing_scale) or self.smoothing_scale <= 0
+            isinstance(self.smoothing_scale, (bool, np.bool_))
+            or not np.isfinite(self.smoothing_scale)
+            or self.smoothing_scale <= 0
         ):
             raise ValueError(f"smoothing_scale must be positive, got {self.smoothing_scale}")
         if not 0.0 <= self.shrinkage <= 1.0:

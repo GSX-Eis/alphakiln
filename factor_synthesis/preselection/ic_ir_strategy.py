@@ -48,7 +48,6 @@ class ICIRPreSelectionStrategy(PreSelectionStrategy):
     """
     
     name = "ic_ir"
-    metric_keys = {"min_abs_ic", "min_abs_ir", "min_abs_t_stat", "max_correlation"}
     
     def select(self, X: pd.DataFrame, y: pd.Series) -> List[str]:
         """
