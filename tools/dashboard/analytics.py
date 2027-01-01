@@ -278,24 +278,70 @@ def compute_ic_series_metrics(
     return json_safe({"rolling_window": rolling_window, "timestamps": list(timestamps), "raw_ic": clean, "rolling_ic": rolling, "cumulative_ic": cumulative, "brush_summary": brush_summary})
 
 
-def _quantile_row_weight(row: Mapping[str, Any]) -> float | None:
-    for key in ("sample_count", "total_sample_count", "cross_section_count"):
-        val = _finite_float(row.get(key))
-        if val is not None and val > 0.0:
-            return val
+_QUANTILE_COUNT_KEYS = ("sample_count", "total_sample_count", "cross_section_count")
+_SAMPLE_COUNT_KEYS = ("sample_count", "total_sample_count")
+
+
+def _nonneg_int(value: Any) -> int | None:
+    num = _finite_float(value)
+    return max(0, int(num)) if num is not None else None
+
+
+def _first_nonneg_int(mapping: Mapping[str, Any], keys: tuple[str, ...]) -> int:
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            parsed = _nonneg_int(mapping[key])
+            if parsed is not None:
+                return parsed
+    return 0
+
+
+def _has_quantile_count_field(
+    row: Mapping[str, Any],
+    *,
+    keys: tuple[str, ...] = _QUANTILE_COUNT_KEYS,
+) -> bool:
+    return any(key in row for key in keys)
+
+
+def _quantile_row_sample_count(
+    row: Mapping[str, Any],
+    *,
+    keys: tuple[str, ...] = _QUANTILE_COUNT_KEYS,
+) -> int | None:
+    for key in keys:
+        if key in row:
+            val = _finite_float(row[key])
+            if val is None or val < 0.0:
+                return None
+            return int(val)
     return None
 
 
 def _aggregate_quantile_metric(grp: Sequence[Mapping[str, Any]], key: str) -> float | None:
-    pairs = [(v, _quantile_row_weight(x)) for x in grp if (v := _finite_float(x.get(key))) is not None]
-    if not pairs:
+    eligible: list[tuple[float, int | None]] = []
+    for x in grp:
+        v = _finite_float(x.get(key))
+        if v is None:
+            continue
+        if _has_quantile_count_field(x):
+            count = _quantile_row_sample_count(x)
+            if count is None or count <= 0:
+                continue
+            eligible.append((v, count))
+        else:
+            eligible.append((v, None))
+    if not eligible:
         return None
-    if len(pairs) == 1:
-        return pairs[0][0]
-    if all(w is not None for _, w in pairs):
-        total_w = math.fsum(w for _, w in pairs if w is not None)
-        return float(math.fsum(w * v for v, w in pairs if w is not None) / total_w)
-    return float(np.mean([v for v, _ in pairs]))
+    positive = [(v, count) for v, count in eligible if count is not None]
+    if positive:
+        if len(positive) == 1:
+            return float(positive[0][0])
+        total_w = math.fsum(count for _, count in positive)
+        return float(math.fsum(count * v for v, count in positive) / total_w)
+    if len(eligible) == 1:
+        return float(eligible[0][0])
+    return float(np.mean([v for v, _ in eligible]))
 
 
 def _dedupe_quantile_group(grp: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
@@ -335,18 +381,15 @@ def compute_quantile_diagnostics(
     for q, raw_g in sorted(by_q.items()):
         g = _dedupe_quantile_group(raw_g)
         sample_count = sum(
-            int(_finite_float(x.get("sample_count")) or _finite_float(x.get("total_sample_count")) or 0)
+            cnt
             for x in g
+            if _finite_float(x.get("mean_return_pct")) is not None
+            and (cnt := _quantile_row_sample_count(x, keys=_SAMPLE_COUNT_KEYS)) is not None
+            and cnt > 0
         )
-        if len(g) == 1:
-            row0 = g[0]
-            mean_ret = _finite_float(row0.get("mean_return_pct"))
-            med_ret = _finite_float(row0.get("median_return_pct"))
-            pos_ratio = _finite_float(row0.get("positive_ratio"))
-        else:
-            mean_ret = _aggregate_quantile_metric(g, "mean_return_pct")
-            med_ret = None
-            pos_ratio = _aggregate_quantile_metric(g, "positive_ratio")
+        mean_ret = _aggregate_quantile_metric(g, "mean_return_pct")
+        med_ret = _aggregate_quantile_metric(g, "median_return_pct") if len(g) == 1 else None
+        pos_ratio = _aggregate_quantile_metric(g, "positive_ratio")
         rows.append({
             "quantile": q, "mean_return_pct": mean_ret, "median_return_pct": med_ret,
             "positive_ratio": pos_ratio, "sample_count": sample_count,
@@ -402,19 +445,27 @@ def compute_exclusion_breakdown(exclusion_summary: Mapping[str, Any] | None, ic_
     rows = select_exclusion_ic_rows(ic_rows)
     reasons: dict[str, int] = {}
     if rows:
-        total = sum(int(_finite_float(r.get("total_count")) or 0) for r in rows)
-        valid = sum(int(_finite_float(r.get("valid_count")) or 0) for r in rows)
-        excluded = sum(int(_finite_float(r.get("excluded_count")) or 0) for r in rows)
+        total = sum(_nonneg_int(r.get("total_count")) or 0 for r in rows)
+        valid = sum(_nonneg_int(r.get("valid_count")) or 0 for r in rows)
+        excluded = sum(_nonneg_int(r.get("excluded_count")) or 0 for r in rows)
         for src in (r.get("exclusion_counts") or {} for r in rows):
             if isinstance(src, Mapping):
                 for k, v in src.items():
-                    if str(k) not in _SUMMARY_COUNT_KEYS and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
-                        reasons[str(k)] = reasons.get(str(k), 0) + int(v)
+                    if str(k) not in _SUMMARY_COUNT_KEYS and isinstance(v, (int, float)) and not isinstance(v, bool):
+                        if (cnt := _nonneg_int(v)) is not None:
+                            reasons[str(k)] = reasons.get(str(k), 0) + cnt
     else:
-        total = int(summary.get("total_count") or summary.get("total") or 0)
-        valid = int(summary.get("valid_count") or summary.get("total_valid") or summary.get("valid") or 0)
-        excluded = int(summary.get("excluded_count") or summary.get("total_excluded") or summary.get("excluded") or 0)
-        reasons = {str(k): int(v) for k, v in summary.items() if str(k) not in _SUMMARY_COUNT_KEYS and isinstance(v, (int, float)) and not isinstance(v, bool)}
+        total = _first_nonneg_int(summary, ("total_count", "total"))
+        valid = _first_nonneg_int(summary, ("valid_count", "total_valid", "valid"))
+        excluded = _first_nonneg_int(summary, ("excluded_count", "total_excluded", "excluded"))
+        reasons = {
+            str(k): cnt
+            for k, v in summary.items()
+            if str(k) not in _SUMMARY_COUNT_KEYS
+            and isinstance(v, (int, float))
+            and not isinstance(v, bool)
+            and (cnt := _nonneg_int(v)) is not None
+        }
     excluded = excluded or sum(reasons.values())
     denom = total or (valid + excluded)
     order_key = lambda kv: (0, _EXCLUSION_RANK[kv[0]], kv[0]) if kv[0] in _EXCLUSION_RANK else (1, -kv[1], kv[0])

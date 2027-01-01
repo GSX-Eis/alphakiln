@@ -1257,3 +1257,36 @@ def test_nere3720_p1_7_time_series_eval_preserves_positions_and_i1_i4(standardiz
     res_pert = _run(pert_factor, pert_ret)
     assert res["oos"].fit_identity == res_pert["oos"].fit_identity
     assert res["train"].statistics.horizons[1].instruments["A"].direction == res_pert["train"].statistics.horizons[1].instruments["A"].direction
+
+
+@pytest.mark.parametrize(
+    ("raw_values", "index"),
+    [
+        pytest.param([0.1, 0.2, 0.3], [10, 20, 30], id="nonzero_int_index"),
+        pytest.param([-0.2, 0.0, 0.4], ["d1", "d2", "d3"], id="string_index"),
+        pytest.param([0.2], [10], id="single_nonzero_index"),
+        pytest.param([0.2, 0.2], [10, 20], id="constant_nonzero_index"),
+        pytest.param([], [], id="empty_series"),
+    ],
+)
+def test_nere3880_ic_summary_non_default_series_index_parity(
+    raw_values: list[float],
+    index: list[object],
+) -> None:
+    """NERE-3880 #28: _ic_summary coerces Series/ArrayLike via np.asarray and matches ndarray field-by-field."""
+    from backtest_and_analysis.evaluation.cross_section import _ic_summary
+
+    arr = np.asarray(raw_values, dtype=np.float64)
+    ser = pd.Series(raw_values, index=index, dtype=np.float64)
+    expected = asdict(_ic_summary(arr))
+    for candidate in (ser, raw_values):
+        actual = asdict(_ic_summary(candidate))
+        assert actual.keys() == expected.keys()
+        for field, exp_val in expected.items():
+            act_val = actual[field]
+            if isinstance(exp_val, float) and np.isnan(exp_val):
+                assert isinstance(act_val, float) and np.isnan(act_val), field
+            elif isinstance(exp_val, float):
+                assert act_val == pytest.approx(exp_val, **TOL), field
+            else:
+                assert act_val == exp_val, field

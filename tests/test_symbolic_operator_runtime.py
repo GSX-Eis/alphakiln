@@ -1325,11 +1325,13 @@ def test_nere3721_where_sparse_overlap_preserved_and_disjoint_rejected() -> None
     pd.testing.assert_series_equal(ops.where(True, selected, other), selected)
 
 
-def test_nere3721_ema_sma_existing_nan_semantics_regression() -> None:
-    """NERE-3721 P1-9b boundary lock: preserve existing ema NaN-reset and sma ewm-carry semantics unchanged."""
+@pytest.mark.parametrize("gap_val", [np.nan, np.inf, -np.inf], ids=["nan", "pos_inf", "neg_inf"])
+def test_nere3721_ema_sma_existing_nan_semantics_regression(gap_val: float) -> None:
+    """NERE-3880 D9=A (I1/I4/I5/I7): ema and sma share nonfinite reset and re-warmup semantics."""
     from factor_mining.symbolic import _runtime_ops as ops
+    from factor_mining.symbolic.operator_runtime import runtime_source_for_operators
 
-    a = pd.Series([1.0, 2.0, np.nan, 4.0, 5.0], index=[10, 11, 12, 13, 14])
+    a = pd.Series([1.0, 2.0, gap_val, 4.0, 5.0], index=[10, 11, 12, 13, 14])
     codes = pd.Series(["A"] * 5, index=[10, 11, 12, 13, 14])
     codes_reordered = pd.Series(["A"] * 5, index=[14, 13, 12, 11, 10])
 
@@ -1345,10 +1347,135 @@ def test_nere3721_ema_sma_existing_nan_semantics_regression() -> None:
     )
     np.testing.assert_allclose(
         sma_out.to_numpy(dtype=float),
-        [np.nan, 1.5, 1.5, 19.0 / 6.0, 49.0 / 12.0],
+        [np.nan, 1.5, np.nan, np.nan, 4.5],
         atol=1e-12,
         rtol=0.0,
         equal_nan=True,
     )
     pd.testing.assert_series_equal(ops.ema(a, 2, codes_reordered), ema_out, atol=1e-12, rtol=0.0)
     pd.testing.assert_series_equal(ops.sma(a, 2, 1, codes_reordered), sma_out, atol=1e-12, rtol=0.0)
+
+    # I1 prefix invariance: truncation and extreme future perturbation must not alter prefix.
+    a_pert = a.copy()
+    a_pert.iloc[3:] = [1e6, -1e6]
+    pd.testing.assert_series_equal(ops.sma(a.iloc[:3], 2, 1, codes.iloc[:3]), sma_out.iloc[:3], atol=1e-12, rtol=0.0)
+    pd.testing.assert_series_equal(ops.sma(a_pert, 2, 1, codes).iloc[:3], sma_out.iloc[:3], atol=1e-12, rtol=0.0)
+
+    # I7 positive scaling linearity.
+    pd.testing.assert_series_equal(ops.sma(a * 3.7, 2, 1, codes), sma_out * 3.7, atol=1e-12, rtol=0.0)
+
+    # I5 compiled dependency closure parity.
+    compiled_ns: dict = {"np": np, "pd": pd}
+    exec(runtime_source_for_operators({"ema", "sma"}), compiled_ns)
+    pd.testing.assert_series_equal(compiled_ns["ema"](a, 2, codes), ema_out, atol=1e-12, rtol=0.0)
+    pd.testing.assert_series_equal(compiled_ns["sma"](a, 2, 1, codes), sma_out, atol=1e-12, rtol=0.0)
+
+
+def test_nere3880_index_alignment_neutralize_winsorize_and_logical_ops() -> None:
+    """NERE-3880 #25-A (I1/I4/I5): non-RangeIndex ndarray alignment and Series label alignment."""
+    from factor_mining.symbolic import _runtime_ops as ops
+    from factor_mining.symbolic.operator_runtime import runtime_source_for_operators
+
+    idx = [10, 11, 12, 13]
+    dates = pd.Series(pd.to_datetime(["2024-01-02"] * 4), index=idx)
+    target = pd.Series([1.0, 2.0, 3.0, 5.0], index=idx)
+    expo_arr = np.array([0.5, 1.0, 1.5, 2.0])
+    expo_series = pd.Series(expo_arr, index=idx)
+    expo_reordered = pd.Series(expo_arr[::-1], index=idx[::-1])
+
+    expected_neut = ops._neutralize_frame(target, [expo_series], dates)
+    assert expected_neut.notna().all()
+    pd.testing.assert_series_equal(
+        ops._neutralize_frame(target, [expo_arr], dates),
+        expected_neut,
+        atol=1e-12,
+        rtol=0.0,
+    )
+    pd.testing.assert_series_equal(
+        ops._neutralize_frame(target, [expo_reordered], dates),
+        expected_neut,
+        atol=1e-12,
+        rtol=0.0,
+    )
+    with pytest.raises(ValueError, match="Misaligned Series indices"):
+        ops._neutralize_frame(target, [pd.Series(expo_arr, index=[0, 1, 2, 3])], dates)
+    with pytest.raises(ValueError, match="Exposure length does not match"):
+        ops._neutralize_frame(target, [np.array([0.5, 1.0])], dates)
+
+    win_arr = np.array([1.0, 2.0, 3.0, 100.0])
+    win_series = pd.Series(win_arr, index=idx)
+    expected_win = ops.winsorize(win_series, 0.1, dates)
+    pd.testing.assert_series_equal(
+        ops.winsorize(win_arr, 0.1, dates),
+        expected_win,
+        atol=1e-12,
+        rtol=0.0,
+    )
+
+    a_bool = pd.Series([True, False], index=[11, 10])
+    b_bool = pd.Series([False, True], index=[10, 11])
+    pd.testing.assert_series_equal(
+        ops.logical_and(a_bool, b_bool),
+        pd.Series([True, False], index=[11, 10], dtype=bool),
+    )
+    pd.testing.assert_series_equal(
+        ops.logical_or(a_bool, b_bool),
+        pd.Series([True, False], index=[11, 10], dtype=bool),
+    )
+    partial_b = pd.Series([True, False], index=[10, 12])
+    pd.testing.assert_series_equal(
+        ops.logical_and(pd.Series([True, True], index=[10, 11]), partial_b),
+        pd.Series([True, False, False], index=[10, 11, 12], dtype=bool),
+    )
+
+    # I5 compiled dependency closure parity.
+    compiled_ns: dict = {"np": np, "pd": pd}
+    exec(runtime_source_for_operators({"neutralize_size", "winsorize", "logical_and", "logical_or"}), compiled_ns)
+    pd.testing.assert_series_equal(
+        compiled_ns["neutralize_size"](target, {"fd_natural_log_of_market_cap": expo_arr}, dates),
+        expected_neut,
+        atol=1e-12,
+        rtol=0.0,
+    )
+    pd.testing.assert_series_equal(
+        compiled_ns["winsorize"](win_arr, 0.1, dates),
+        expected_win,
+        atol=1e-12,
+        rtol=0.0,
+    )
+    pd.testing.assert_series_equal(
+        compiled_ns["logical_and"](a_bool, b_bool),
+        pd.Series([True, False], index=[11, 10], dtype=bool),
+    )
+
+
+def test_nere3880_power_signed_semantics_ndarray_and_zero_negative_exp() -> None:
+    """NERE-3880 #41 D11=A (I5/I7): signed power keeps sign(a)*|a|^b, handles ndarray and 0^neg -> NaN."""
+    from factor_mining.symbolic import _runtime_ops as ops
+    from factor_mining.symbolic.operator_runtime import runtime_source_for_operators
+
+    assert ops.power.__doc__ and "sign(a)" in ops.power.__doc__
+    assert ops.power(-2.0, 2.0) == pytest.approx(-4.0, abs=1e-12)
+    assert ops.power(-4.0, 0.5) == pytest.approx(-2.0, abs=1e-12)
+    assert np.isnan(ops.power(0.0, -1.0))
+    assert np.isnan(ops.power(np.array(0.0), -1.0))
+
+    arr_sq = ops.power(np.array([-2.0, 2.0]), 2.0)
+    np.testing.assert_allclose(arr_sq, [-4.0, 4.0], atol=1e-12, rtol=0.0)
+
+    arr_inv = ops.power(np.array([0.0, -2.0, 2.0]), -1.0)
+    ser_inv = ops.power(pd.Series([0.0, -2.0, 2.0], index=[10, 11, 12]), -1.0)
+    np.testing.assert_allclose(arr_inv, [np.nan, -0.5, 0.5], atol=1e-12, rtol=0.0, equal_nan=True)
+    np.testing.assert_allclose(ser_inv.to_numpy(dtype=float), arr_inv, atol=1e-12, rtol=0.0, equal_nan=True)
+
+    # I5 compiled closure parity.
+    compiled_ns: dict = {"np": np, "pd": pd}
+    exec(runtime_source_for_operators({"power"}), compiled_ns)
+    assert np.isnan(compiled_ns["power"](0.0, -1.0))
+    np.testing.assert_allclose(compiled_ns["power"](np.array([-2.0, 2.0]), 2.0), arr_sq, atol=1e-12, rtol=0.0)
+    for base in (-1.0, 1.0):
+        assert ops.power(np.array([base]), np.nan)[0] == base
+        assert ops.power(base, np.nan) == base
+        assert compiled_ns["power"](base, np.nan) == base
+    assert np.isnan(ops.power(2.0, np.nan))
+    assert np.isnan(ops.power(np.nan, 0.0))

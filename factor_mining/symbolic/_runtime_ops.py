@@ -128,9 +128,26 @@ def sign(a):
 
 
 def power(a, b):
+    """Signed power operator ``sign(a) * |a| ** float(b)``.
+
+    Preserves the sign of negative bases across integer and fractional exponents.
+    Returns ``np.nan`` when raising ``0.0`` to a negative exponent, matching
+    ``pd.Series`` semantics across scalars and ``np.ndarray`` inputs.
+    """
+    exp = float(b)
     if isinstance(a, pd.Series):
-        return np.sign(a) * np.power(a.abs(), float(b))
-    return np.sign(float(a)) * (abs(float(a)) ** float(b))
+        series = pd.to_numeric(a, errors="coerce").astype(float)
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            return np.sign(series) * np.power(series.abs(), exp)
+    if _is_scalar_value(a):
+        if a is None or a is pd.NA:
+            return np.nan
+        val = float(a.item() if isinstance(a, np.ndarray) else a)
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            return float(np.sign(val) * np.power(abs(val), exp))
+    arr = np.asarray(a, dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        return np.sign(arr) * np.power(np.abs(arr), exp)
 
 
 def pow(a, b):
@@ -180,7 +197,7 @@ def winsorize(a, limit, dates):
     if np.isscalar(a) or a is pd.NA:
         return a
     series = pd.to_numeric(
-        a if isinstance(a, pd.Series) else pd.Series(a),
+        a if isinstance(a, pd.Series) else pd.Series(a, index=_resolve_cs_index(dates, None)),
         errors="coerce",
     ).astype(float)
     q = min(max(float(limit), 0.0), 0.49)
@@ -614,26 +631,18 @@ def wma(a, window, codes):
     return _rolling_full_window_transform(a, codes, w, lambda windows: windows @ weights)
 
 
-def sma(a, window, modifier, codes):
-    w = _window(window)
-    alpha = min(max(float(modifier) / float(w), 1e-6), 1.0)
-    series, code_series = _series_for_codes(a, codes)
-    return series.groupby(code_series, group_keys=False).transform(
-        lambda item: item.ewm(alpha=alpha, min_periods=w, adjust=False).mean()
-    )
-
-
-def ema(a, window, codes):
-    w = _window(window)
-    alpha = 2.0 / (w + 1.0)
-    series, code_series = _series_for_codes(a, codes)
-    out = pd.Series(np.nan, index=series.index, dtype=float)
-    for _, group in series.groupby(code_series, sort=False):
-        values = group.to_numpy(dtype=float, copy=False)
-        result = np.full(len(group), np.nan, dtype=float)
+def _ewm_reset_on_nonfinite(series, code_series, w, alpha):
+    numeric = pd.to_numeric(series, errors="coerce").astype(float)
+    out_values = np.full(len(numeric), np.nan, dtype=float)
+    if numeric.empty or not np.isfinite(alpha):
+        return pd.Series(out_values, index=numeric.index, dtype=float)
+    all_values = numeric.to_numpy(dtype=float, copy=False)
+    for positions in numeric.groupby(code_series, sort=False).indices.values():
+        pos = np.asarray(positions, dtype=np.intp)
         state = np.nan
         valid_count = 0
-        for position, value in enumerate(values):
+        for idx in pos:
+            value = all_values[idx]
             if not np.isfinite(value):
                 state = np.nan
                 valid_count = 0
@@ -641,9 +650,22 @@ def ema(a, window, codes):
             state = value if valid_count == 0 else alpha * value + (1.0 - alpha) * state
             valid_count += 1
             if valid_count >= w:
-                result[position] = state
-        out.loc[group.index] = result
-    return out
+                out_values[idx] = state
+    return pd.Series(out_values, index=numeric.index, dtype=float)
+
+
+def sma(a, window, modifier, codes):
+    w = _window(window)
+    alpha = min(max(float(modifier) / float(w), 1e-6), 1.0)
+    series, code_series = _series_for_codes(a, codes)
+    return _ewm_reset_on_nonfinite(series, code_series, w, alpha)
+
+
+def ema(a, window, codes):
+    w = _window(window)
+    alpha = 2.0 / (w + 1.0)
+    series, code_series = _series_for_codes(a, codes)
+    return _ewm_reset_on_nonfinite(series, code_series, w, alpha)
 
 
 def _series_for_codes(value, codes):
@@ -850,11 +872,21 @@ def ne(a, b):
 
 
 def logical_and(a, b):
-    return np.logical_and(a, b)
+    left, right = _align_comparison(a, b)
+    if isinstance(left, pd.Series) and left.dtype == object:
+        left = _as_bool_series(left)
+    if isinstance(right, pd.Series) and right.dtype == object:
+        right = _as_bool_series(right)
+    return np.logical_and(left, right)
 
 
 def logical_or(a, b):
-    return np.logical_or(a, b)
+    left, right = _align_comparison(a, b)
+    if isinstance(left, pd.Series) and left.dtype == object:
+        left = _as_bool_series(left)
+    if isinstance(right, pd.Series) and right.dtype == object:
+        right = _as_bool_series(right)
+    return np.logical_or(left, right)
 
 
 def _align_where_branch(branch, index, *, require_overlap=False):
@@ -957,11 +989,31 @@ def sumif(a, window, condition, codes):
 
 def _neutralize_frame(target, exposures, dates, in_pool=None):
     series, mask = _apply_pool_mask(target, dates, in_pool)
-    frame = pd.DataFrame({"target": series, "date": dates})
+    if isinstance(dates, pd.Series):
+        if not series.empty and dates.empty:
+            raise ValueError("Misaligned Series indices between input and grouping codes")
+        _, aligned_dates = _series_for_codes(series, dates)
+    else:
+        date_arr = np.asarray(dates)
+        if date_arr.ndim != 1 or len(date_arr) != len(series):
+            raise ValueError("dates length does not match target length")
+        aligned_dates = pd.Series(dates, index=series.index)
+    frame = pd.DataFrame({"target": series, "date": aligned_dates})
     exposure_names = []
     for idx, exposure in enumerate(exposures):
         name = f"x{idx}"
-        frame[name] = pd.Series(exposure)
+        if isinstance(exposure, pd.Series):
+            if not series.empty and exposure.empty:
+                raise ValueError("Misaligned Series indices between input and grouping codes")
+            _, aligned_exposure = _series_for_codes(series, exposure)
+        else:
+            if _is_scalar_value(exposure):
+                raise ValueError("Exposure must be a 1D sequence matching target length")
+            exp_arr = np.asarray(exposure)
+            if exp_arr.ndim != 1 or len(exp_arr) != len(series):
+                raise ValueError("Exposure length does not match target length")
+            aligned_exposure = pd.Series(exposure, index=series.index)
+        frame[name] = aligned_exposure
         exposure_names.append(name)
     out = pd.Series(np.nan, index=series.index, dtype=float)
     for _, group in frame.replace([np.inf, -np.inf], np.nan).dropna().groupby("date", sort=False):

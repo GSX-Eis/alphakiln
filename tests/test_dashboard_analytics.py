@@ -1878,3 +1878,148 @@ def test_nere3718_p1_2_paired_spread_and_direction_priority_preserved() -> None:
     assert fallback["spread_top_minus_bottom"] == pytest.approx(3.96 - 1.88, abs=1e-12)
     assert fallback["spread_method"] == "bucket_mean_diff_fallback"
     assert fallback["hit_rate"] == pytest.approx(0.9) and fallback["hit_rate_basis"] == "positive_ic_ratio_fallback"
+
+
+@pytest.mark.parametrize(
+    ("q_rows", "exp_mean", "exp_med", "exp_pos", "exp_count"),
+    [
+        pytest.param(
+            [
+                {"quantile": 1, "sample_count": 100, "mean_return_pct": 2.0, "positive_ratio": 0.8},
+                {"quantile": 1, "sample_count": 0, "mean_return_pct": -10.0, "positive_ratio": 0.0},
+            ],
+            2.0, None, 0.8, 100,
+            id="zero_sample_row_excluded_without_unweighted_fallback",
+        ),
+        pytest.param(
+            [
+                {"quantile": 1, "sample_count": 100, "mean_return_pct": 2.0, "positive_ratio": 0.8},
+                {"quantile": 1, "sample_count": -10, "mean_return_pct": -10.0, "positive_ratio": 0.0},
+            ],
+            2.0, None, 0.8, 100,
+            id="negative_sample_row_excluded",
+        ),
+        pytest.param(
+            [
+                {"quantile": 1, "sample_count": 100, "mean_return_pct": 2.0, "positive_ratio": 0.8},
+                {"quantile": 1, "sample_count": 500, "mean_return_pct": float("nan"), "positive_ratio": float("nan")},
+            ],
+            2.0, None, 0.8, 100,
+            id="nan_metric_row_not_counted_in_sample_count",
+        ),
+        pytest.param(
+            [
+                {"quantile": 1, "sample_count": 0, "total_sample_count": 50, "mean_return_pct": 2.0, "median_return_pct": 1.5, "positive_ratio": 0.8},
+            ],
+            None, None, None, 0,
+            id="explicit_zero_sample_count_does_not_fall_through",
+        ),
+        pytest.param(
+            [
+                {"quantile": 1, "sample_count": -10, "mean_return_pct": 2.0, "median_return_pct": 1.5, "positive_ratio": 0.8},
+            ],
+            None, None, None, 0,
+            id="single_row_negative_sample_count_returns_none",
+        ),
+        pytest.param(
+            [
+                {"quantile": 1, "sample_count": 0, "mean_return_pct": 2.0, "positive_ratio": 0.8},
+                {"quantile": 1, "sample_count": -5, "mean_return_pct": -10.0, "positive_ratio": 0.0},
+            ],
+            None, None, None, 0,
+            id="all_nonpositive_counts_do_not_fall_back_to_unweighted",
+        ),
+        pytest.param(
+            [
+                {"quantile": 1, "mean_return_pct": 2.0, "median_return_pct": 1.5, "positive_ratio": 0.8},
+            ],
+            2.0, 1.5, 0.8, 0,
+            id="single_row_legacy_missing_count_preserved",
+        ),
+        pytest.param(
+            [
+                {"quantile": 1, "mean_return_pct": 2.0, "sample_count": None, "total_sample_count": 50},
+            ],
+            None, None, None, 0,
+            id="explicit_null_sample_count_does_not_fall_through",
+        ),
+        pytest.param(
+            [
+                {"quantile": 1, "mean_return_pct": 2.0},
+                {"quantile": 1, "sample_count": 0, "mean_return_pct": -10.0},
+            ],
+            2.0, None, None, 0,
+            id="excluded_zero_count_row_does_not_suppress_legacy_row",
+        ),
+        pytest.param(
+            [
+                {"quantile": 1, "mean_return_pct": 2.0},
+                {"quantile": 1, "sample_count": -10, "mean_return_pct": -10.0},
+            ],
+            2.0, None, None, 0,
+            id="excluded_negative_count_row_does_not_suppress_legacy_row",
+        ),
+    ],
+)
+def test_nere3880_quantile_sample_count_conservation_and_non_fallthrough(
+    q_rows: list[dict[str, object]],
+    exp_mean: float | None,
+    exp_med: float | None,
+    exp_pos: float | None,
+    exp_count: int,
+) -> None:
+    assert da._quantile_row_sample_count({"sample_count": 0, "total_sample_count": 50}) == 0
+    assert da._quantile_row_sample_count({"sample_count": -1, "total_sample_count": 50}) is None
+    assert da._quantile_row_sample_count({"sample_count": float("nan"), "total_sample_count": 50}) is None
+    assert da._quantile_row_sample_count({"sample_count": None, "total_sample_count": 50}) is None
+    assert da._quantile_row_sample_count({"total_sample_count": 50}) == 50
+
+    row = da.compute_quantile_diagnostics(q_rows)["rows"][0]
+    assert row["sample_count"] == exp_count
+    assert (row["mean_return_pct"] is None) if exp_mean is None else (row["mean_return_pct"] == pytest.approx(exp_mean, abs=1e-12))
+    assert (row["median_return_pct"] is None) if exp_med is None else (row["median_return_pct"] == pytest.approx(exp_med, abs=1e-12))
+    assert (row["positive_ratio"] is None) if exp_pos is None else (row["positive_ratio"] == pytest.approx(exp_pos, abs=1e-12))
+
+    # Full-bar DuckDB fixed-column SQL NULL placeholders are stripped by adapter while preserving total_sample_count.
+    full_rows, _ = adapter._select_quantile_rows(
+        {},
+        [{"horizon_bars": 1, "quantile": 1, "mean_return_pct": 2.0, "sample_count": None, "total_sample_count": 50, "cross_section_count": None}],
+        "full",
+        1,
+    )
+    full_res = da.compute_quantile_diagnostics(full_rows)["rows"][0]
+    assert full_res["mean_return_pct"] == pytest.approx(2.0, abs=1e-12)
+    assert full_res["sample_count"] == 50
+
+
+@pytest.mark.parametrize(
+    ("summary", "exp_counts", "exp_reasons"),
+    [
+        pytest.param({"total_count": float("nan")}, (0, 0, 0), {}, id="nan_total_count"),
+        pytest.param(
+            {"total_count": float("inf"), "valid_count": True, "excluded_count": -3, "factor_missing": float("nan"), "missing_bar": -2},
+            (0, 0, 0),
+            {},
+            id="inf_bool_negative_clamped_and_sanitized",
+        ),
+        pytest.param(
+            {"total_count": 0, "total": 50, "valid_count": 0, "excluded_count": 0},
+            (0, 0, 0),
+            {},
+            id="explicit_zero_total_count_not_overridden_by_alias",
+        ),
+    ],
+)
+def test_nere3880_compute_exclusion_breakdown_nonfinite_and_bool_guard(
+    summary: dict[str, object],
+    exp_counts: tuple[int, int, int],
+    exp_reasons: dict[str, int],
+) -> None:
+    bd = da.compute_exclusion_breakdown(summary)
+    assert (bd["total_count"], bd["valid_count"], bd["excluded_count"]) == exp_counts
+    assert {item["reason"]: item["count"] for item in bd["breakdown"]} == exp_reasons
+
+    # Split metrics with explicit n_times=0 must not fall through to count or fabricate returns.
+    split_zero = adapter._split_quantiles_from_metrics({"buckets": {"1": {"mean": -0.05, "n_times": 0, "count": 5}}})
+    assert split_zero[0]["sample_count"] == 0
+    assert da.compute_quantile_diagnostics(split_zero)["rows"][0]["mean_return_pct"] is None
