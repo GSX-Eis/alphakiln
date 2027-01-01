@@ -696,6 +696,7 @@ def _size_snapshots(root, synth, frame, labels, cap, cfg):
 @pytest.mark.parametrize("prepared", [False, True], ids=["direct", "snapshot"])
 def test_size_fold_isolation(tmp_path, monkeypatch, prepared):
     synth, days, frame, labels, cap, cfg = _size_window()
+    cfg["random_state"] = 17 if prepared else 31
     # Exercise a transform that replaces missing values with zero before caching.
     cfg["preprocess"] = {"ALL": "raw_zscore"}
     fits, paths = [], []
@@ -709,6 +710,7 @@ def test_size_fold_isolation(tmp_path, monkeypatch, prepared):
 
     def record_fit(X, *args, **kwargs):
         model = fit(X, *args, **kwargs)
+        assert model.random_state == cfg["random_state"]
         fits.append((X.copy(), model.predict(X)))
         return model
 

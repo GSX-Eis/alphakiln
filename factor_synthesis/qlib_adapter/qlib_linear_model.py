@@ -6,6 +6,7 @@ Qlib兼容的线性模型包装器
 支持自定义CV指标 (IC, Top-K, Sharpe) 进行参数搜索。
 """
 
+from numbers import Real
 from typing import NamedTuple, Dict, List, Optional, Tuple, Any
 from collections import defaultdict
 from contextlib import nullcontext
@@ -60,6 +61,26 @@ def _fit_linear_estimator(model, X, y, *, sample_weight=None):
     return model.fit(X, y, sample_weight=sample_weight)
 
 
+def _regularization_values(raw, name, *, allow_zero=False):
+    if isinstance(raw, np.ndarray):
+        raw = raw.tolist()
+    if not isinstance(raw, (list, tuple)) or not raw:
+        raise ValueError(f"{name} must be a nonempty sequence")
+    if any(isinstance(v, bool) or not isinstance(v, Real) for v in raw):
+        raise ValueError(f"{name} must contain numbers")
+    values = np.asarray(raw, dtype=float)
+    if not np.isfinite(values).all() or (values < 0).any() or (not allow_zero and (values == 0).any()):
+        raise ValueError(f"{name} contains invalid regularization values")
+    return values
+
+
+def _validated_alpha_range(raw) -> np.ndarray:
+    values = _regularization_values(raw, "lasso_alpha_range")
+    if len(values) == 2 and values[0] >= values[1]:
+        raise ValueError("lasso_alpha_range must be strictly increasing")
+    return values
+
+
 def _resolve_alpha_grid(cfg: dict, logger: logging.Logger) -> np.ndarray:
     """
     Resolve alpha grid from config.
@@ -67,24 +88,16 @@ def _resolve_alpha_grid(cfg: dict, logger: logging.Logger) -> np.ndarray:
     grid using n_alphas. Otherwise uses the list directly (explicit alpha list).
     """
     raw = cfg.get('lasso_alpha_range', None)
-    n_alphas = int(cfg.get('n_alphas', 50))
+    n_alphas = cfg.get("n_alphas", 50)
+    if isinstance(n_alphas, bool) or not isinstance(n_alphas, (int, np.integer)) or n_alphas < 1:
+        raise ValueError("n_alphas must be a positive integer")
 
     if raw is None:
         return np.logspace(-5, 0, n_alphas)
 
-    arr = np.asarray(raw, dtype=float)
-    if arr.ndim == 0:
-        return np.array([float(arr)])
-
-    # [min, max] -> log-spaced grid
+    arr = _validated_alpha_range(raw)
     if len(arr) == 2:
-        lo, hi = float(arr[0]), float(arr[1])
-        if lo <= 0 or hi <= 0 or lo >= hi:
-            logger.warning(
-                "[AlphaGrid] Invalid range [%.2e, %.2e], fallback to logspace(-5, 0, %d)",
-                lo, hi, n_alphas,
-            )
-            return np.logspace(-5, 0, n_alphas)
+        lo, hi = arr
         grid = np.logspace(np.log10(lo), np.log10(hi), n_alphas)
         logger.info(
             "[AlphaGrid] Generated %d alphas in [%.2e, %.2e] (log-spaced)",
@@ -253,7 +266,9 @@ class QlibLinearWrapper:
         selection = getattr(dataset, "linear_selection", None)
         arrays = self._training_arrays(dataset, X_train, y_train)
         folds = None
-        if selection is None and (not stable_mode or stability_cfg.get("nested_complementary_pairs")):
+        if self.use_cv and selection is None and (
+            not stable_mode or stability_cfg.get("nested_complementary_pairs")
+        ):
             folds = self._prepare_folds(dataset, X_train, y_train, weighted=arrays[3] is not None)
         return self._fit_linear(dataset, stable_mode, folds, selection, arrays)
 
@@ -324,6 +339,42 @@ class QlibLinearWrapper:
         aligned[train] = training_weights(frame.iloc[train], raw_returns, self.config, self.logger)
         return aligned
 
+    def _effective_l1_ratios(self):
+        if self.model_type == "ridge":
+            return [0.0]
+        if self.model_type == "lasso":
+            return [1.0]
+        if self.model_type not in ("elasticnet", "quantile_elasticnet"):
+            raise ValueError(f"Unsupported linear model: {self.model_type}")
+        defaults = [0.1, 0.5, 0.7, 0.9, 0.95, 0.99]
+        if self.param_search_metric in self.CUSTOM_CV_METRICS:
+            defaults = [0.5, 0.9, 0.99]
+        if not self.use_cv:
+            if "l1_ratio" in self.config:
+                return [self.config["l1_ratio"]]
+            defaults = [0.5]
+        return self.config.get("l1_ratio_range", defaults)
+
+    def _fixed_selection(self):
+        alpha = self.config.get("alpha")
+        raw = self.config.get("lasso_alpha_range")
+        values = _validated_alpha_range(raw) if raw is not None else ()
+        if alpha is not None:
+            alpha = float(_regularization_values([alpha], "alpha")[0])
+        elif len(values) == 1:
+            alpha = float(values[0])
+        else:
+            raise ValueError("lasso_use_cv=False requires alpha or a single lasso_alpha_range value")
+        ratios = self._effective_l1_ratios()
+        if self.model_type in ("elasticnet", "quantile_elasticnet"):
+            ratios = _regularization_values(ratios, "l1_ratio_range", allow_zero=True).tolist()
+            if len(ratios) != 1 or ratios[0] > 1:
+                raise ValueError("lasso_use_cv=False requires one l1_ratio in [0, 1]")
+        return dict(method=self.model_type, alpha=alpha, alpha_grid_min=alpha, alpha_grid_max=alpha,
+                    l1_ratio=ratios[0],
+                    l1_ratio_grid=ratios, cv_folds=0, cv_metric=None, cv_score=None,
+                    cv_candidate_count=0, cv_evaluated_candidate_count=0)
+
     def _fit_linear(self, dataset, stable_mode, folds, selection, arrays):
         raw_returns = getattr(dataset, "raw_returns", None)
         X_values, y_values, X_index, sample_weight, metric_y, baseline_y = arrays
@@ -340,7 +391,11 @@ class QlibLinearWrapper:
                 metric_y=metric_y,
                 baseline_y=baseline_y, folds=folds,
             )
-        elif self.param_search_metric in self.CUSTOM_CV_METRICS and self.use_cv:
+        elif not self.use_cv:
+            model_info = self._fit_selected(
+                X_values, y_values, X_index, sample_weight, self._fixed_selection(), raw_returns
+            )
+        elif self.param_search_metric in self.CUSTOM_CV_METRICS:
             # 使用自定义指标进行交叉验证 (PanelPurgedKFold)
             model_info = self._fit_with_custom_cv(
                 X_values,
@@ -640,7 +695,8 @@ class QlibLinearWrapper:
         frequency_threshold = float(stable.get("selection_frequency", 0.8))
         pair_count = int(stable.get("complementary_pairs", 12))
         block_days = int(stable.get("block_trading_days", 20))
-        seed = int(stable.get("random_seed", 42))
+        outer_seed = cfg.get("random_state")
+        seed = int(stable.get("random_seed", 42 if outer_seed is None else outer_seed))
         if aggregation == "stable_support" and (
             not 0 < frequency_threshold <= 1 or not 1 <= minimum <= maximum
         ):
@@ -899,13 +955,12 @@ class QlibLinearWrapper:
         )
         
         scores = None
-        l1_ratios = cfg.get("l1_ratio_range", [0.1, 0.5, 0.7, 0.9, 0.95, 0.99])
+        ratios = self._effective_l1_ratios()
         # Built-in paths need a shared design and a matching selection loss.
         explicit_grid = (
             self.model_type in ("lasso", "elasticnet") and self._native_cv_metric == "r2"
             or self.model_type == "quantile_elasticnet" and self._native_cv_metric != "pinball_score"
         )
-        ratios = l1_ratios if self.model_type in ("elasticnet", "quantile_elasticnet") else [1.]
         if folds is not None or explicit_grid:
             if self.model_type in ("ridge", "quantile_elasticnet"):
                 grid = [(a, r) for a in alphas for r in ratios]
@@ -931,7 +986,7 @@ class QlibLinearWrapper:
             )
         elif self.model_type == 'elasticnet':
             self.model = ElasticNetCV(
-                l1_ratio=l1_ratios,
+                l1_ratio=ratios,
                 alphas=alphas,
                 cv=cv,
                 max_iter=max_iter,
@@ -948,7 +1003,7 @@ class QlibLinearWrapper:
                 tau, max_irls,
             )
             self.model = QuantileElasticNetCV(
-                l1_ratio=l1_ratios,
+                l1_ratio=ratios,
                 alphas=alphas,
                 quantile=tau,
                 cv=cv,
@@ -983,7 +1038,7 @@ class QlibLinearWrapper:
         if rerank_result is not None:
             new_alpha, new_l1 = rerank_result.alpha, rerank_result.l1_ratio
             old_alpha = _fitted_regularization_param(self.model, 'alpha', 0.0)
-            old_l1 = _fitted_regularization_param(self.model, 'l1_ratio', 1.0)
+            old_l1 = _fitted_regularization_param(self.model, 'l1_ratio', ratios[0])
             if (new_alpha, new_l1) != (old_alpha, old_l1):
                 # Re-train with the reranked-best alpha on full training data
                 self._set_estimator(new_alpha, new_l1)
@@ -991,7 +1046,7 @@ class QlibLinearWrapper:
         
         # 提取模型信息
         alpha = _fitted_regularization_param(self.model, 'alpha', 0.0)
-        l1_ratio = _fitted_regularization_param(self.model, 'l1_ratio', 1.0)
+        l1_ratio = _fitted_regularization_param(self.model, 'l1_ratio', ratios[0])
         
         coefficients = {
             name: float(coef)
@@ -1215,12 +1270,14 @@ class QlibLinearWrapper:
                     )
                     continue
                 if evaluator is None:
-                    if native_metric == "r2" and model_type != "ridge":
-                        score = regression_r2(y_val, model.predict(X_val))
-                    elif native_metric != "mse":
+                    weights = None if sample_weight is None else sample_weight[val_idx]
+                    if native_metric == "r2" and model_type == "ridge":
+                        score = model.score(X_val, y_val, sample_weight=weights)
+                    elif native_metric == "r2":
+                        score = regression_r2(y_val, model.predict(X_val), sample_weight=weights)
+                    elif native_metric == "pinball_score":
                         score = model.score(X_val, y_val)
                     else:
-                        weights = None if sample_weight is None else sample_weight[val_idx]
                         score = -np.average((model.predict(X_val) - y_val) ** 2, weights=weights)
                     if np.isfinite(score):
                         out.append((alpha, l1, 0, float(score)))
@@ -1407,7 +1464,7 @@ class QlibLinearWrapper:
         cfg = self.config
         
         alphas = _resolve_alpha_grid(cfg, self.logger)
-        l1_ratios = cfg.get('l1_ratio_range', [0.5, 0.9, 0.99])
+        l1_ratios = self._effective_l1_ratios()
         cv_folds = cfg.get('lasso_cv_folds', 5)
         
         # Every validation date is retained; only immature training labels purge.
@@ -1417,10 +1474,7 @@ class QlibLinearWrapper:
         )
         
         # 参数网格搜索
-        if self.model_type in ('elasticnet', 'quantile_elasticnet'):
-            param_grid = [(a, l1) for a in alphas for l1 in l1_ratios]
-        else:
-            param_grid = [(a, 1.0) for a in alphas]
+        param_grid = [(a, l1) for a in alphas for l1 in l1_ratios]
         factor_counts = sorted({
             max(1, int(value) if folds else min(int(value), X.shape[1]))
             for value in (cfg.get('factor_count_grid') or [])
@@ -1450,7 +1504,7 @@ class QlibLinearWrapper:
         
         best_score = -np.inf
         best_alpha = alphas[len(alphas) // 2] if len(alphas) > 0 else 0.01
-        best_l1_ratio = 0.9
+        best_l1_ratio = l1_ratios[0]
         best_factor_count = 0
         
         self.logger.info(

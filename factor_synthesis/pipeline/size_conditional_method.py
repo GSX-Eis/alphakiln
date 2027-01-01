@@ -615,6 +615,7 @@ def _fit_elasticnet(
     sample_weight: Optional[np.ndarray],
     max_iter: int,
     tol: float,
+    random_state: int = 42,
 ) -> ElasticNet:
     model = ElasticNet(
         alpha=alpha,
@@ -622,7 +623,7 @@ def _fit_elasticnet(
         fit_intercept=True,
         max_iter=max_iter,
         tol=tol,
-        random_state=42,
+        random_state=random_state,
         selection="cyclic",
     )
     model.fit(X, y, sample_weight=sample_weight)
@@ -1039,6 +1040,7 @@ def select_inner_policy(
             sample_weight=fold_weights[i][train_gate] if fold_weights[i] is not None else None,
             max_iter=int(normalized_config["max_iter"]),
             tol=float(normalized_config["tol"]),
+            random_state=normalized_config.get("random_state", 42),
         )
         feature_names.update(dict.fromkeys(fold_names))
         for name, coefficient in zip(fold_names, model.coef_):
@@ -1301,6 +1303,7 @@ def run_size_conditional_synthesis(
         sample_weight=gated_weights,
         max_iter=normalized["max_iter"],
         tol=normalized["tol"],
+        random_state=normalized["random_state"],
     )
     if not np.any(np.abs(model.coef_) > 1e-12):
         if len(stable_positions) == len(feature_names):
@@ -1319,6 +1322,7 @@ def run_size_conditional_synthesis(
             sample_weight=gated_weights,
             max_iter=normalized["max_iter"],
             tol=normalized["tol"],
+            random_state=normalized["random_state"],
         )
         if not np.any(np.abs(model.coef_) > 1e-12):
             raise ValueError("selected ElasticNet is all-zero on the full feature set")

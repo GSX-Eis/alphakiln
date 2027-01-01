@@ -213,13 +213,15 @@ def validate_synthesis_options(config: dict[str, Any]) -> None:
     top_m = config.get("rerank_top_m", 10)
     if isinstance(top_m, bool) or not isinstance(top_m, Integral) or top_m < 1:
         raise ValueError("param_search_metric rerank_top_m must be a positive integer")
+    if "alpha_grid" in config:
+        raise ValueError("Unsupported alpha_grid, use lasso_alpha_range instead")
+    truncate = config.get("eval_truncate_bottom_pct", 0)
+    if isinstance(truncate, bool) or not isinstance(truncate, Real) or not 0 <= truncate < 1:
+        raise ValueError("param_search_metric requires 0 <= eval_truncate_bottom_pct < 1")
     if config.get("method") != "lightgbm":
         model = str(config.get("model_type", "lasso")).lower()
         default = "pinball_score" if model == "quantile_elasticnet" else "mse"
         metric = config.get("param_search_metric", default)
-        truncate = config.get("eval_truncate_bottom_pct", 0)
-        if isinstance(truncate, bool) or not isinstance(truncate, Real) or not 0 <= truncate < 1:
-            raise ValueError("param_search_metric requires 0 <= eval_truncate_bottom_pct < 1")
         if metric == "pinball_score" and model != "quantile_elasticnet":
             raise ValueError("param_search_metric=pinball_score requires quantile_elasticnet")
         if config.get("quantile_tau", 0.8) is None:
@@ -227,10 +229,12 @@ def validate_synthesis_options(config: dict[str, Any]) -> None:
         native_metric = metric == default or (model == "ridge" and metric == "r2")
         if not config.get("lasso_use_cv", True) and (not native_metric or truncate):
             raise ValueError("lasso_use_cv=False requires a native param_search_metric without truncation")
-        if config.get("support_stability", {}).get("enabled") and (
-            truncate or "param_search_metric" in config or "rerank_top_m" in config
-        ):
-            raise ValueError("support_stability owns selection and conflicts with param_search_metric or reranking")
+        stability = config.get("support_stability", {})
+        if stability.get("enabled"):
+            if not config.get("lasso_use_cv", True) and stability.get("nested_complementary_pairs"):
+                raise ValueError("nested_complementary_pairs requires lasso_use_cv=True")
+            if truncate or "param_search_metric" in config or "rerank_top_m" in config:
+                raise ValueError("support_stability owns selection and conflicts with param_search_metric or reranking")
         if metric == "gt_score" and not truncate:
             raise ValueError("param_search_metric=gt_score requires eval_truncate_bottom_pct > 0")
         # Custom objectives truncate directly across the full grid, without a shortlist.
@@ -250,6 +254,7 @@ class SynthesisMethodConfig(_StrictSynthesisModel):
     factor_group: str
     model_type: LinearModelType | None = None
     lasso_use_cv: bool = True
+    alpha: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
     quantile_tau: float = Field(default=0.8, gt=0, lt=1)
     lasso_n_jobs: int = 1
     random_state: int | None = None

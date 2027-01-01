@@ -302,6 +302,8 @@ def test_rank_cv_return_scale(model):
     data.raw_returns *= 10
     data.label_df["target"] = data.raw_returns.groupby(level=0).rank(pct=True) - 0.6
     scaled = QlibLinearWrapper(cfg).fit(data)
+    ratio = {"ridge": 0., "lasso": 1.}.get(model, .5)
+    assert (first["l1_ratio"], first["l1_ratio_grid"]) == (ratio, [ratio])
     assert first["cv_score"] == pytest.approx(0.02)
     assert scaled["cv_score"] == pytest.approx(0.20)
     assert scaled["coefficients"] == first["coefficients"]
@@ -587,3 +589,160 @@ def test_truncated_objective_constant_and_scaled_targets():
     evaluator = CVMetricEvaluator("r2", {})
     assert evaluator.evaluate(np.ones(3), np.ones(3), np.zeros(3)) == 1.
     assert evaluator.evaluate(np.zeros(3), np.ones(3), np.zeros(3)) == 0.
+
+
+def test_fixed_lasso_prefix_and_replay():
+    from sklearn.linear_model import Lasso
+    from utils.config.schemas.synthesis import SynthesisMethodConfig
+
+    cfg = dict(method="lasso", factor_group="f", model_type="lasso", lasso_use_cv=False, alpha=.05)
+    assert SynthesisMethodConfig.model_validate(cfg).alpha == .05
+    cfg["lasso_alpha_range"] = [.01, 1.]
+    for cutoff in (8, 12):
+        for shock in (False, True):
+            data, _ = _rank_panel()
+            days = data.feature_df.index.levels[0]
+            data.segments["train"] = (days[0], days[cutoff])
+            data.segments["valid"] = (days[cutoff], days[cutoff])
+            data.linear_fold_features = lambda *_: pytest.fail("unexpected CV")
+            if shock:
+                data.feature_df.loc[days[cutoff + 1:]] = 1e6
+                data.label_df.loc[days[cutoff + 1:]] = -1e6
+            else:
+                data.feature_df = data.feature_df.loc[:days[cutoff]]
+                data.label_df = data.label_df.loc[:days[cutoff]]
+            wrapper = QlibLinearWrapper(cfg)
+            info = wrapper.fit(data)
+            assert type(wrapper.model) is Lasso and wrapper.model.alpha == .05
+            assert info["cv_folds"] == 0 and info["cv_score"] is None
+            actual = wrapper.predict(data, "train")
+            x = data.feature_df.loc[actual.index, "x"]
+            np.testing.assert_allclose(actual, x * info["coefficients"]["x"] + info["intercept"], atol=1e-12)
+            np.testing.assert_allclose(actual, (x - 2) * .175, atol=1e-12)
+            if shock:
+                pd.testing.assert_series_equal(actual, prefix)
+            else:
+                prefix = actual
+
+
+@pytest.mark.parametrize("options", [{}, {"alpha": 0}, {"alpha": np.inf}, {"alpha": True},
+                                     {"lasso_alpha_range": [.1, .2]}, {"alpha": -.1}])
+def test_fixed_alpha_required(options):
+    data, _ = _rank_panel()
+    with pytest.raises(ValueError, match="alpha"):
+        QlibLinearWrapper(dict(lasso_use_cv=False, **options)).fit(data)
+
+
+@pytest.mark.parametrize("model", ["elasticnet", "quantile_elasticnet", "ridge"])
+def test_fixed_singleton(model):
+    data, _ = _rank_panel()
+    cfg = dict(model_type=model, lasso_use_cv=False, lasso_alpha_range=[.01], l1_ratio_range=[.7])
+    info = QlibLinearWrapper(cfg).fit(data)
+    assert info["alpha"] == .01 and info["cv_folds"] == 0
+    assert info["l1_ratio"] == (0. if model == "ridge" else .7)
+
+
+@pytest.mark.parametrize("grid", [[10., 1.], [0], [-1, 2, 3], [np.nan], [np.inf], [], [[1]], "bad", .1])
+def test_invalid_linear_grid(grid):
+    with pytest.raises(ValueError, match="lasso_alpha_range"):
+        _mod._resolve_alpha_grid({"lasso_alpha_range": grid}, LOGGER)
+
+
+@pytest.mark.parametrize("ratios", [[.1, .9], [-.1], [1.1], [np.nan]])
+def test_fixed_ratio_required(ratios):
+    data, _ = _rank_panel()
+    with pytest.raises(ValueError, match="l1_ratio"):
+        QlibLinearWrapper(dict(model_type="elasticnet", lasso_use_cv=False, alpha=.01,
+                               l1_ratio_range=ratios)).fit(data)
+
+
+def test_shared_training_options():
+    with pytest.raises(ValueError, match="lasso_alpha_range"):
+        QlibLinearWrapper({"alpha_grid": [10., 20.]})
+    with pytest.raises(ValueError, match="eval_truncate_bottom_pct"):
+        _mod.validate_synthesis_options(dict(method="lightgbm", eval_truncate_bottom_pct=1.))
+
+
+@pytest.mark.parametrize("model", ["ridge", "lasso", "elasticnet", "quantile_elasticnet"])
+def test_weighted_fold_r2(model):
+    from sklearn.metrics import r2_score
+    from sklearn.linear_model import RidgeCV
+
+    data, cfg = _rank_panel()
+    cfg.update(model_type=model, param_search_metric="r2", lasso_alpha_range=[.001, 10.], n_alphas=2)
+    wrapper = QlibLinearWrapper(cfg)
+    wrapper.feature_names = ["x"]
+    X, y, index = data.feature_df.values, data.label_df.values.ravel(), data.feature_df.index
+    weights = np.ones(len(y))
+    folds = []
+    for train, valid in wrapper._splits(index):
+        weights[valid[-1]] = .01
+        y[valid[-1]] = -5.
+        folds.append(_mod._Fold(X, y, index, weights, None, None, ["x"], train, valid))
+    native = wrapper._fit_with_sklearn_cv(X, y, index, weights)
+    if model == "ridge":
+        assert isinstance(wrapper.model, RidgeCV)
+    explicit = wrapper._fit_with_sklearn_cv(X, y, index, weights, folds=folds)
+    scores = []
+    for fold in folds:
+        tr, va = fold.train, fold.valid
+        wrapper.model.fit(X[tr], y[tr], sample_weight=weights[tr])
+        scores.append(r2_score(y[va], wrapper.model.predict(X[va]), sample_weight=weights[va]))
+    assert explicit["cv_score"] == pytest.approx(np.mean(scores), abs=1e-9)
+    assert native["alpha"] == explicit["alpha"]
+    assert native["cv_score"] == pytest.approx(explicit["cv_score"], abs=1e-9)
+    if model == "quantile_elasticnet":
+        pinball = QlibLinearWrapper(dict(cfg, param_search_metric="pinball_score"))
+        pinball.feature_names = ["x"]
+        info = pinball._fit_with_sklearn_cv(X, y, index, weights, folds=folds)
+        assert np.isfinite(info["cv_score"]) and info["cv_score"] < 0
+
+
+def test_support_seed_fallback_and_override():
+    data, _ = _rank_panel()
+    data.label_df["target"] *= np.repeat(np.arange(1., 19.), 5)
+
+    def members(seed, **options):
+        cfg = dict(model_type="elasticnet", random_state=seed, lasso_alpha_range=[.001],
+                   support_stability=dict(enabled=True, aggregation="equal_weight_bagging",
+                                          block_trading_days=2, complementary_pairs=2, **options))
+        return QlibLinearWrapper(cfg).fit(data)["support_stability"]["members"]
+
+    assert members(7) != members(31)
+    assert members(7) == members(31, random_seed=7)
+    assert members(None) == members(42)
+    assert members(0) == members(None, random_seed=0) != members(42)
+
+
+@pytest.mark.parametrize("grid", [None, [.2, 1.]])
+def test_fixed_alpha_is_valid_in_selection_record(grid):
+    from factor_synthesis.orchestration.bundle_emitter import build_lasso_selection_record
+
+    data, _ = _rank_panel()
+    cfg = dict(model_type="lasso", lasso_use_cv=False, alpha=.05)
+    if grid is not None:
+        cfg["lasso_alpha_range"] = grid
+    record = build_lasso_selection_record(QlibLinearWrapper(cfg).fit(data), cfg)
+    assert (record["alpha"], record["cv_folds"], record["alpha_invalid"]) == (.05, 0, False)
+    assert record["alpha_grid_min"] == record["alpha_grid_max"] == .05
+
+
+@pytest.mark.parametrize("grid", [[10., 1.], [0.], [np.nan], []])
+def test_fixed_alpha_rejects_invalid_configured_range(grid):
+    data, _ = _rank_panel()
+    cfg = dict(model_type="lasso", lasso_use_cv=False, alpha=.05, lasso_alpha_range=grid)
+    with pytest.raises(ValueError, match="lasso_alpha_range"):
+        QlibLinearWrapper(cfg).fit(data)
+
+
+@pytest.mark.parametrize("options", [{"enabled": False}, {}])
+def test_fixed_fit_allows_disabled_nested_support_config(options):
+    cfg = dict(model_type="elasticnet", lasso_use_cv=False, alpha=.05,
+               l1_ratio_range=[.5])
+    data, _ = _rank_panel()
+    expected = QlibLinearWrapper(cfg).fit(data)
+    data, _ = _rank_panel()
+    cfg["support_stability"] = dict(options, nested_complementary_pairs=[1, 2, 3])
+    actual = QlibLinearWrapper(cfg).fit(data)
+    assert (actual["alpha"], actual["cv_folds"]) == (.05, 0)
+    assert actual["coefficients"] == expected["coefficients"]
