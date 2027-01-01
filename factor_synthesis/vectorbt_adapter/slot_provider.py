@@ -916,6 +916,15 @@ class SlotDataProvider:
         return bool(np.isfinite(px) and px > 0)
 
     @staticmethod
+    def _is_finite_number(val: Any) -> bool:
+        if val is None or isinstance(val, (bool, np.bool_)) or not pd.notna(val):
+            return False
+        try:
+            return bool(np.isfinite(float(val)))
+        except (TypeError, ValueError):
+            return False
+
+    @staticmethod
     def _freeze_cache_part(value: Any) -> Any:
         if isinstance(value, Mapping):
             return json.dumps(dict(value), sort_keys=True, default=str)
@@ -1071,6 +1080,8 @@ class SlotDataProvider:
 
         limits_ok_row, paused_known_row = batch["limits_ok"][t_idx], batch["paused_known"][t_idx]
         halted_row, st_hist_row = batch["halted"][t_idx], batch["st_hist"][t_idx]
+        bar_present_mat = batch.get("bar_present")
+        bar_present_row = bar_present_mat[t_idx] if bar_present_mat is not None else None
         fallback_limits = batch["fallback_limits"]
         df_scale = resolve_price_scale(exec_price_df)
         df_is_raw = df_scale is PriceScale.RAW
@@ -1099,15 +1110,19 @@ class SlotDataProvider:
             if not self._is_valid_price(val):
                 continue
             used_df_fallback = True
-            if (df_is_adjusted and resolved_exec_field not in {"open", "close"}) or not limits_ok_row[si]:
+            if df_is_adjusted and resolved_exec_field not in {"open", "close"}:
                 continue
+            row_bar_present = True if bar_present_row is None else bool(bar_present_row[si])
             if side == "hold":
-                allowed_list.append(stock)
+                if limits_ok_row[si] or not row_bar_present:
+                    allowed_list.append(stock)
                 continue
-            if not df_is_raw or not paused_known_row[si] or halted_row[si]:
+            if not limits_ok_row[si] or not df_is_raw or not paused_known_row[si] or halted_row[si]:
                 continue
             hi, lo = fallback_limits.get((t_idx, si), (np.nan, np.nan))
-            buy_ok, sell_ok = (not st_hist_row[si]) and not (float(val) >= hi), not (float(val) <= lo)
+            if not (np.isfinite(hi) and np.isfinite(lo)):
+                continue
+            buy_ok, sell_ok = (not st_hist_row[si]) and (float(val) < hi), float(val) > lo
             if (side == "buy" and buy_ok) or (side == "sell" and sell_ok) or (side == "both" and buy_ok and sell_ok):
                 allowed_list.append(stock)
         return allowed_list, False
@@ -1302,18 +1317,30 @@ class SlotDataProvider:
         is_ashare: bool,
         has_limit_cols: bool,
         is_non_st: bool,
+        exec_px_from_df: bool = False,
     ) -> Dict[str, bool]:
         if is_ashare:
-            limits_ok = True
-            paused_known = True
-            if bar is not None:
-                if has_limit_cols:
-                    limits_ok = bool(
-                        pd.notna(bar.get("high_limit"))
-                        and pd.notna(bar.get("low_limit"))
-                    )
-                if "paused" in bar:
-                    paused_known = pd.notna(bar.get("paused"))
+            resolve_status = getattr(slot.microstructure, "resolve_daily_status", None)
+            if callable(resolve_status):
+                session_id = str(row_grid["session_id"].iloc[0])
+                limits_ok, paused_known, _halted, bar_present = resolve_status(session_id, stock)
+                hold_limits_ok = bool(limits_ok or (exec_px_from_df and bar is None and not bar_present))
+            else:
+                limits_ok = True
+                paused_known = True
+                if bar is not None:
+                    if has_limit_cols:
+                        limits_ok = bool(
+                            SlotDataProvider._is_finite_number(bar.get("high_limit"))
+                            and SlotDataProvider._is_finite_number(bar.get("low_limit"))
+                        )
+                    if "paused" in bar:
+                        p_val = bar.get("paused")
+                        paused_known = bool(
+                            isinstance(p_val, (bool, np.bool_))
+                            or SlotDataProvider._is_finite_number(p_val)
+                        )
+                hold_limits_ok = limits_ok
             valid = bool(exec_px is not None and limits_ok)
             if not valid or not paused_known:
                 buy_ok = False
@@ -1338,7 +1365,7 @@ class SlotDataProvider:
                             row_grid.assign(side="sell"), instrument_id=stock
                         ).iloc[0]
                     )
-            hold_ok = valid
+            hold_ok = bool(exec_px is not None and hold_limits_ok)
         else:
             buy_ok = bool(
                 slot.microstructure.tradability_mask(
@@ -1486,6 +1513,7 @@ class SlotDataProvider:
                     is_ashare=is_ashare,
                     has_limit_cols=has_limit_cols,
                     is_non_st=stock in non_st_set,
+                    exec_px_from_df=exec_px_from_df,
                 )
                 local_states[stock] = state
                 if row_cache is not None and not is_df_dependent:
