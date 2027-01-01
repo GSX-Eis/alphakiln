@@ -1649,3 +1649,44 @@ def test_py36_ignores_unsupported_syntax_in_stripped_test_helper(tmp_path, cloud
         _export(JqCloudTarget(), cloud_bundle, tmp_path / "cloud")
         out = tmp_path / "cloud" / STRATEGY_FILENAME
     assert "test_helper" not in out.read_text(encoding="utf-8")
+
+
+def test_py36_value_alias_uses_parameter_instead_of_outer_type():
+    from targets.jq_cloud._build.py36_compat import apply_py36_fixes
+
+    source = (
+        'from typing import List\n'
+        'def probe(List):\n'
+        '    lookup = List\n'
+        '    def f(arg: lookup[1 | 2]): return arg\n'
+        '    return f.__annotations__["arg"]\n'
+    )
+    code, issues = apply_py36_fixes(source)
+    assert not issues
+    ns = {}
+    exec(compile(code, '<case>', 'exec', dont_inherit=True), ns)
+    assert ns['probe']([0, 0, 0, 42]) == 42
+
+
+@pytest.mark.parametrize("binding", ["    Alias = List\n", "    if True:\n        Alias = List\n"])
+def test_py36_local_type_alias_and_direct_parameter(binding):
+    from typing import List, Union
+    from targets.jq_cloud._build.py36_compat import apply_py36_fixes
+
+    source = (
+        "from typing import List\n"
+        "def direct(List):\n"
+        "    def f(arg: List[1 | 2]): return arg\n"
+        "    return f.__annotations__['arg']\n"
+        "def unshadowed():\n"
+        f"{binding}"
+        "    def f(arg: Alias[int | str]): return arg\n"
+        "    return f.__annotations__['arg']\n"
+    )
+    code, issues = apply_py36_fixes(source)
+    assert not issues
+    ns = {}
+    exec(compile(code, "<case>", "exec", dont_inherit=True), ns)
+    assert ns["direct"]([0, 0, 0, 42]) == 42
+    assert ns["unshadowed"]() == List[Union[int, str]]
+    assert sum(isinstance(n, ast.BitOr) for n in ast.walk(ast.parse(code))) == 1

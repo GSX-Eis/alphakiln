@@ -171,10 +171,10 @@ def _walk_scoped_annotations(tree: ast.AST, callback: Callable[[ast.AST, str, _S
                         callback(arg, "annotation", outer)
                 if stmt.returns is not None:
                     callback(stmt, "returns", outer)
-                fn_b, fn_ts, fn_tm = _collect_bindings(stmt.body, visible=outer)
                 params = {a.arg for a in all_args}
-                frames.append(_ScopeFrame(fn_b | params, {k: v for k, v in fn_ts.items() if k not in params}, fn_tm - params, False, set(params), set(fn_b)))
-                _visit(stmt.body, frames[-1], seq_shadow=False)
+                fn_b = _collect_bindings(stmt.body)[0]
+                frames.append(_ScopeFrame(fn_b | params, {p: "value" for p in params}, set(), False, set(params), set(fn_b)))
+                _visit(stmt.body, frames[-1], seq_shadow=True)
                 frames.pop()
             elif isinstance(stmt, ast.ClassDef):
                 frames.append(_ScopeFrame(is_class=True, defined_later=_collect_bindings(stmt.body)[0]))
@@ -187,8 +187,7 @@ def _walk_scoped_annotations(tree: ast.AST, callback: Callable[[ast.AST, str, _S
                 )
                 for blk in blocks:
                     _visit(blk, frame, seq_shadow=seq_shadow)
-            visible = _resolve_scope(frames) if isinstance(stmt, (ast.Assign, ast.AnnAssign)) else frame
-            b, ts, tm = _collect_bindings([stmt], frame.typing_modules, visible=visible)
+            b, ts, tm = _collect_bindings([stmt], frame.typing_modules, visible=_resolve_scope(frames))
             if seq_shadow:
                 frame.merge(b, ts, tm)
             frame.available_now.update(b)
