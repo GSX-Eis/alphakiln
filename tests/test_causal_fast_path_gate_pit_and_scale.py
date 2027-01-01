@@ -3534,7 +3534,7 @@ def test_sparse_event_no_price_and_active_budget():
     assert cg._supplement_active_cutoffs(selected, days[2:-1], [], [], 3, np.random.default_rng(0)) == selected
 
 
-@pytest.mark.parametrize("gap_index", [1, 18])
+@pytest.mark.parametrize("gap_index", [1, 18, -1])
 def test_bar_gap_pin_does_not_displace_default_random_cutoff(gap_index):
     from backtest_and_analysis.evaluation import causal_gate as cg
 
@@ -3544,16 +3544,19 @@ def test_bar_gap_pin_does_not_displace_default_random_cutoff(gap_index):
     rng = np.random.default_rng(0)
     pool, period = [events["pool"]], [events["period"]]
     priority = cg._build_truncation_priority(active, primary=pool, secondary=[gap], period=period)
-    initial = cg._initial_truncations(active, 3, rng, [gap, *priority])
-    draw, = set(initial) - {gap, active[-1]}
+    state = {}
+    initial = cg._initial_truncations(active, 3, rng, [gap, *priority], state=state)
+    anchor = gap if gap != active[-1] else pool[0]
+    draw, = set(initial) - {anchor, active[-1]}
+    assert state["truncation_draw"] == draw
+    first = cg._bar_pre_eval(initial, [gap])
+    assert first == (draw if gap != active[-1] else pool[0])
     base = cg._supplement_active_cutoffs(initial, active, [], period, 3, rng,
                                         preserve_priority=[*pool, gap, *period],
-                                        pinned_cutoffs=(gap,))
+                                        pinned_cutoffs=cg._pin_comparable_prefix(first, active))
     final = cg._cover_events({}, base, events, active, pinned=gap, gaps=[gap])
     assert set(final) == {draw, active[-1], *events.values()}
-    first = cg._bar_pre_eval(initial, [gap])
-    assert first == draw
-    actual = cg._cover_events({}, base, events, active, pinned=first, gaps=[gap])
+    actual = cg._cover_events(state, base, events, active, pinned=first, gaps=[gap])
     assert cg._including_pre_eval(actual, first, replay=False) == final
 
 

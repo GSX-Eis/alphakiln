@@ -1666,11 +1666,16 @@ def _bar_period_cutoffs(
 
 def _initial_truncations(
     interior: list[pd.Timestamp], count: int, rng: np.random.Generator, priority: list[pd.Timestamp],
+    *, state: dict[str, Any] | None = None,
 ) -> list[pd.Timestamp]:
     # Leave one random draw even when several structural boundaries coexist.
     if count == 3 and interior:
         priority = [interior[-1], *[ts for ts in priority if ts != interior[-1]][:1]]
-    return _select_cutoffs(interior, count, rng, priority=priority)
+    selected = _select_cutoffs(interior, count, rng, priority=priority)
+    if state is not None and count == 3:
+        # Capture the draw before active rebalancing can change the tail or anchor.
+        state["truncation_draw"] = next((ts for ts in selected if ts not in priority), None)
+    return selected
 
 
 def _build_truncation_priority(
@@ -3217,16 +3222,16 @@ def _cover_events(
     state["event_cutoffs"] = events
     if not events or not active or len(cutoffs) < 3:
         return cutoffs
-    # One structural point was reserved in the base sample. Keep its random
-    # companion even if that draw itself covers another event.
     tail = active[-1]
-    structural = [*gaps[:1], events.get("pool"), events.get("period")]
-    anchor = next((ts for ts in structural if ts in cutoffs and ts != tail), None)
-    draw = next((ts for ts in cutoffs if ts != tail and ts != anchor and (ts in active or ts == pinned)), None)
-    if gaps and pinned in cutoffs and pinned != gaps[0]:
-        draw = pinned
+    draw = state.get("truncation_draw")
+    if draw is None or draw not in active:
+        structural = [*gaps[:1], events.get("pool"), events.get("period")]
+        anchor = next((ts for ts in structural if ts in cutoffs and ts != tail), None)
+        draw = next((ts for ts in cutoffs if ts != tail and ts != anchor and (ts in active or ts == pinned)), None)
     required = list(dict.fromkeys([tail, *events.values()]))
-    for ts in (draw, *_pin_comparable_prefix(pinned, active), *gaps[:1]):
+    if draw is not None and draw not in required:
+        required.append(draw)
+    for ts in (*_pin_comparable_prefix(pinned, active), *gaps[:1]):
         if ts in cutoffs and ts not in required and len(required) < 6:
             required.append(ts)
     budget = max(len(cutoffs), len(required))
@@ -3773,7 +3778,9 @@ def _verify_slot_factor(
         priority = _build_truncation_priority(
             obs_interior, primary=pool_b_cutoffs, secondary=b_cutoffs, period=p_cutoffs,
         )
-        selected = _initial_truncations(obs_interior, n_truncations, rng, priority=[*b_cutoffs[:1], *priority])
+        selected = _initial_truncations(
+            obs_interior, n_truncations, rng, [*b_cutoffs[:1], *priority], state=state,
+        )
         return obs_cutoffs, obs_interior, b_cutoffs, pool_b_cutoffs, p_cutoffs, selected
 
     pre_grid = pristine_full_grid if bar_grid else prefetch["raw_unadjusted_grid"]
@@ -5772,7 +5779,9 @@ def _verify_dynamic_bar_grid_factor(
     )
     bar_ctx["pool_cutoffs"], bar_ctx["gap_cutoffs"] = pool_bar_cutoffs, boundary_bar_cutoffs
     bar_ctx["trunc_preserve_priority"] = [*pool_bar_cutoffs[:1], *boundary_bar_cutoffs[:1], *period_bar_cutoffs[:1]]
-    trunc_cutoffs = _initial_truncations(interior, n_truncations, rng, [*boundary_bar_cutoffs[:1], *trunc_priority])
+    trunc_cutoffs = _initial_truncations(
+        interior, n_truncations, rng, [*boundary_bar_cutoffs[:1], *trunc_priority], state=state,
+    )
     bar_ctx["pit_win"] = effective_pit_window(factor)
     # Native equity acceptance needs actual finite observations. Preserve the
     # fixed probe budget for legacy grids without a declared warmup.
