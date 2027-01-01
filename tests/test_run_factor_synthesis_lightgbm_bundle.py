@@ -380,7 +380,7 @@ def test_orchestration_bundle_emitter_parity_2b2_ce1(tmp_path, mode: str) -> Non
         _, _, payload = build_lightgbm_bundle_payload([{"train_end": "2023-12-29", "model_path": str(txt_path), "feature_names": ["f1", "f2"]}], synthesis_name="lgb", factor_group="g", experiment="LightGBM", created_at="2026-01-01 00:00:00")
         bundle_file = model_dir / "lgb_model_bundle_lgb.json"
         bundle_file.write_text(json.dumps(payload), encoding="utf-8")
-        method_name, synth_cfg, model_infos = "lightgbm", {"method": "lightgbm", "preprocess": {"ALL": "zscore"}}, [{"feature_names": ["f1", "f2"]}]
+        method_name, synth_cfg, model_infos = "lightgbm", {"method": "lightgbm", "random_state": 999, "preprocess": {"ALL": "zscore"}}, [{"feature_names": ["f1", "f2"]}]
 
     synth = object.__new__(run_factor_synthesis.FactorSynthesizer)
     synth.config_path, synth.execution_dir, synth.run_id, synth.frequency = str(cfg_path), exec_dir, f"ce1_{mode}", "1d"
@@ -413,6 +413,7 @@ def test_orchestration_bundle_emitter_parity_2b2_ce1(tmp_path, mode: str) -> Non
         assert model_doc["index"]["models"][0]["blend_only"] is True
         assert model_doc["index"]["models"][0]["blend_weights"] == {"f2": 1.0}
     else:
+        assert manifest["random_seed"] == 999
         assert model_doc["index"]["models"][0]["model_file"] == "lgb_2023-12-29.txt"
     assert pd.read_csv(bundle_dir / manifest["backtest_nav"]["path"])["nav"].tolist() == pytest.approx([1.01, 1.0302])
 

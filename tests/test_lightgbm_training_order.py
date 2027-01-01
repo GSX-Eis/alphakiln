@@ -1244,7 +1244,29 @@ def test_nere3886_small_cross_section_sharpe_trains_and_eval_rejects_constants(
         assert np.isfinite(degen_wrapper.predict(degen_dataset)).all()
 
 
-@pytest.mark.parametrize("objective", ["sharpe_surrogate", "topk_sharpe"])
+@pytest.mark.parametrize("objective", ["topk_sharpe", "sharpe_surrogate"])
+def test_sharpe_groups_after_universe_reentry(objective):
+    dates = pd.bdate_range("2025-01-02", periods=3)
+    members = ["A", "B", "C", "D"]
+    keys = [(day, stock) for day, pool in zip(dates, [members, ["B"], members])
+            for stock in pool]
+    groups = pd.Series([day for day, _ in keys]).value_counts(sort=False).to_numpy()
+    labels = [.04, .02, -.01, -.03, 10000., -.05, .05, .02, -.02]
+    pred = np.zeros(len(keys))
+    dataset = lgb.Dataset(np.arange(len(keys), dtype=float)[:, None], label=labels,
+                          group=groups, params={"num_threads": 1, "min_data_in_bin": 1,
+                                                "verbosity": -1}).construct()
+    grad, hess = QlibCustomObjectives.get_lgb_objective(objective)(pred, dataset)
+    assert grad[4] == 0.0
+    for group in (slice(0, 4), slice(5, 9)):
+        expected = QlibCustomObjectives._global_sharpe_loss(
+            pred[group], dataset.get_label()[group], None)
+        np.testing.assert_allclose(grad[group], expected[0])
+        np.testing.assert_allclose(hess[group], expected[1])
+        assert np.max(np.abs(grad[group])) > 0.0
+
+
+@pytest.mark.parametrize("objective", ["topk_sharpe", "sharpe_surrogate"])
 def test_nere3886_sharpe_early_stopping_uses_aligned_raw_returns_and_prefix_i1(
     monkeypatch, objective: str
 ) -> None:
@@ -1252,76 +1274,57 @@ def test_nere3886_sharpe_early_stopping_uses_aligned_raw_returns_and_prefix_i1(
     from factor_synthesis.qlib_adapter.data_converter import FactorPilotDataset
     from factor_synthesis.qlib_adapter.processors import TargetCSProcessor
 
-    rng = np.random.default_rng(404)
-    dates = pd.bdate_range("2025-02-03", periods=18)
-    stocks = [f"S{i:02d}" for i in range(6)]
-    keys = pd.MultiIndex.from_product([dates, stocks], names=["datetime", "instrument"])
-    signal = np.tile(np.linspace(-1.0, 1.0, len(stocks)), len(dates))
-    features = pd.DataFrame(
-        {"alpha": signal + rng.normal(0.0, 0.1, len(keys)), "aux": rng.normal(size=len(keys))},
-        index=keys,
-    )
-    # Time-varying market return shifts raw return mean/vol across dates; CS demean+rank removes it from y_valid.
-    market = np.repeat(np.linspace(-0.08, 0.12, len(dates)), len(stocks))
-    raw_ret = pd.Series(market + 0.015 * signal, index=keys, name="raw_ret")
-    proc = TargetCSProcessor(cs_demean=True, cs_rank=True)
-    transformed = proc(raw_ret.to_frame("label")).iloc[:, 0]
-
-    segments = {"train": (dates[0], dates[9]), "valid": (dates[11], dates[14]), "test": (dates[15], dates[17])}
-    dataset = FactorPilotDataset(features, transformed.to_frame("y"), segments)
-    dataset.raw_returns = raw_ret.copy()
-
-    captured_valid_labels = []
+    dates = pd.bdate_range("2025-02-03", periods=25)
+    keys = pd.MultiIndex.from_product(
+        [dates, [f"S{i:02d}" for i in range(6)]], names=["datetime", "instrument"])
+    rng = np.random.default_rng(13)
+    x = pd.DataFrame(rng.normal(size=(len(keys), 6)), index=keys)
+    market = np.repeat(rng.normal(.005, .03, len(dates)), 6)
+    raw = .02 * x[0] - .01 * x[1] + market + rng.normal(0., .02, len(keys))
+    target = TargetCSProcessor(cs_demean=True, cs_rank=True)(raw.to_frame("label"))
+    segments = {"train": (dates[0], dates[14]), "valid": (dates[16], dates[21]),
+                "test": (dates[22], dates[24])}
+    cfg = dict(frequency="1d", _label_exit_dates=dict(zip(dates[:-1], dates[1:])),
+               lgb_custom_objective=objective, lgb_learning_rate=.15,
+               lgb_n_estimators=12, lgb_early_stopping_rounds=3,
+               lgb_min_child_samples=2, lgb_n_jobs=1, lgb_bagging_freq=2,
+               lgb_feature_fraction=.7, lgb_bagging_fraction=.8, random_state=7)
     real_train = lgb.train
 
-    def observe_train(params, train_set, valid_sets=None, **kwargs):
-        captured_valid_labels.append(np.asarray(valid_sets[0].get_label(), dtype=float).copy())
-        return real_train(params, train_set, valid_sets=valid_sets, **kwargs)
+    def fit(features, labels, returns):
+        dataset = FactorPilotDataset(features, labels, segments)
+        dataset.raw_returns = returns
+        expected = returns if returns is not None else labels.iloc[:, 0]
+        valid_idx = dataset.prepare("valid", col_set="feature").index
+        history = {}
 
-    monkeypatch.setattr(lgb, "train", observe_train)
-    cfg = {
-        "frequency": "1d",
-        "_label_exit_dates": dict(zip(dates[:-1], dates[1:])),
-        "lgb_custom_objective": objective,
-        "lgb_learning_rate": 0.1,
-        "lgb_n_estimators": 8,
-        "lgb_early_stopping_rounds": 3,
-        "lgb_min_child_samples": 2,
-        "lgb_n_jobs": 1,
-        "lgb_bagging_freq": 0,
-        "lgb_feature_fraction": 1.0,
-        "lgb_random_state": 7,
-    }
-    wrapper = QlibLGBWrapper(cfg)
-    info = wrapper.fit(dataset)
-    valid_idx = dataset.prepare("valid", col_set="feature").index
-    valid_order = np.argsort(valid_idx.get_level_values("datetime"), kind="stable")
-    expected_valid_raw = raw_ret.reindex(valid_idx.take(valid_order)).to_numpy(dtype=float)
-    np.testing.assert_allclose(captured_valid_labels[-1], expected_valid_raw, rtol=1e-6, atol=1e-6)
-    assert not np.allclose(captured_valid_labels[-1], transformed.reindex(valid_idx.take(valid_order)).to_numpy())
+        def observe_train(params, train_set, valid_sets, callbacks, **kwargs):
+            np.testing.assert_allclose(
+                valid_sets[0].get_label(), expected.reindex(valid_idx).to_numpy(), rtol=1e-6, atol=1e-6
+            )
+            # Record before early stopping discards the rounds after the best tree.
+            return real_train(
+                params, train_set, valid_sets=valid_sets,
+                callbacks=[*callbacks, lgb.record_evaluation(history)], **kwargs
+            )
 
-    # Verify early-stopping best_iteration matches manual sharpe_eval_metric peak over booster iterations.
-    eval_fn = QlibCustomObjectives.get_lgb_eval_metric("sharpe", frequency="1d")
-    X_val = dataset.prepare("valid", col_set="feature").iloc[valid_order]
-    dval_check = lgb.Dataset(
-        X_val.values, label=expected_valid_raw,
-        group=X_val.groupby(level="datetime").size().values,
-    )
-    iter_scores = [
-        eval_fn(wrapper.model.predict(X_val.values, num_iteration=it), dval_check)[1]
-        for it in range(1, wrapper.model.num_trees() + 1)
-    ]
-    assert info["best_iteration"] == int(np.argmax(iter_scores)) + 1
+        monkeypatch.setattr(lgb, "train", observe_train)
+        wrapper = QlibLGBWrapper(cfg)
+        best = wrapper.fit(dataset)["best_iteration"]
+        scores = history["valid"]["sharpe"]
+        assert len(scores) == best + cfg["lgb_early_stopping_rounds"]
+        assert best == int(np.argmax(scores)) + 1
+        return best, scores, wrapper.predict(dataset, segment="valid")
 
-    # I1 prefix invariance: perturbing raw_returns strictly after valid dates cannot alter fit or predictions.
-    dataset_perturbed = FactorPilotDataset(features, transformed.to_frame("y"), segments)
-    perturbed_raw = raw_ret.copy()
-    perturbed_raw.loc[perturbed_raw.index.get_level_values("datetime") > dates[14]] = -1e6
-    dataset_perturbed.raw_returns = perturbed_raw
-    wrapper_p = QlibLGBWrapper(cfg)
-    info_p = wrapper_p.fit(dataset_perturbed)
-    assert info_p["best_iteration"] == info["best_iteration"]
-    pd.testing.assert_series_equal(wrapper.predict(dataset), wrapper_p.predict(dataset_perturbed), check_exact=True)
+    future = keys.get_level_values("datetime") > dates[21]
+    best, scores, predictions = fit(x[~future], target[~future], raw[~future])
+    x.loc[future], target.loc[future], raw.loc[future] = 1e4, -1e5, 1e6
+    perturbed_best, perturbed_scores, perturbed_predictions = fit(x, target, raw)
+    assert (perturbed_best, perturbed_scores) == (best, scores)
+    pd.testing.assert_series_equal(predictions, perturbed_predictions, check_exact=True)
+
+    transformed_best, _, _ = fit(x, target, None)
+    assert [best, transformed_best] == [3, 4]
 
 
 @pytest.mark.parametrize("metric", ["mse", "rmse"])
@@ -1489,6 +1492,12 @@ def test_nere3886_random_state_propagation_bagging_freq_and_bundle_emitter(
         w_b.fit(seed_ds)
         if path_name == "qlib":
             assert w_a1.qlib_model is not None and w_b.qlib_model is not None
+        files = [tmp_path / f"{path_name}_{i}.txt" for i in range(3)]
+        for wrapper, model_file in zip((w_a1, w_a2, w_b), files):
+            wrapper.save_model(str(model_file))
+        first, repeat, other = [model_file.read_bytes() for model_file in files]
+        assert first == repeat
+        assert first != other
         p_a1 = w_a1.predict(seed_ds)
         p_a2 = w_a2.predict(seed_ds)
         p_b = w_b.predict(seed_ds)
