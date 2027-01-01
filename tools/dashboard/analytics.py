@@ -301,7 +301,7 @@ def _has_quantile_count_field(
     *,
     keys: tuple[str, ...] = _QUANTILE_COUNT_KEYS,
 ) -> bool:
-    return any(key in row and row[key] is not None for key in keys)
+    return any(key in row for key in keys)
 
 
 def _quantile_row_sample_count(
@@ -310,7 +310,7 @@ def _quantile_row_sample_count(
     keys: tuple[str, ...] = _QUANTILE_COUNT_KEYS,
 ) -> int | None:
     for key in keys:
-        if key in row and row[key] is not None:
+        if key in row:
             val = _finite_float(row[key])
             if val is None or val < 0.0:
                 return None
@@ -319,24 +319,29 @@ def _quantile_row_sample_count(
 
 
 def _aggregate_quantile_metric(grp: Sequence[Mapping[str, Any]], key: str) -> float | None:
-    entries = [
-        (v, _quantile_row_sample_count(x), _has_quantile_count_field(x))
-        for x in grp
-        if (v := _finite_float(x.get(key))) is not None
-    ]
-    if not entries:
+    eligible: list[tuple[float, int | None]] = []
+    for x in grp:
+        v = _finite_float(x.get(key))
+        if v is None:
+            continue
+        if _has_quantile_count_field(x):
+            count = _quantile_row_sample_count(x)
+            if count is None or count <= 0:
+                continue
+            eligible.append((v, count))
+        else:
+            eligible.append((v, None))
+    if not eligible:
         return None
-    positive = [(v, count) for v, count, _ in entries if count is not None and count > 0]
+    positive = [(v, count) for v, count in eligible if count is not None]
     if positive:
         if len(positive) == 1:
             return float(positive[0][0])
         total_w = math.fsum(count for _, count in positive)
         return float(math.fsum(count * v for v, count in positive) / total_w)
-    if any(has_field for _, _, has_field in entries):
-        return None
-    if len(entries) == 1:
-        return float(entries[0][0])
-    return float(np.mean([v for v, _, _ in entries]))
+    if len(eligible) == 1:
+        return float(eligible[0][0])
+    return float(np.mean([v for v, _ in eligible]))
 
 
 def _dedupe_quantile_group(grp: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:

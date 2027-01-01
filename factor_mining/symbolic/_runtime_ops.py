@@ -143,8 +143,6 @@ def power(a, b):
         if a is None or a is pd.NA:
             return np.nan
         val = float(a.item() if isinstance(a, np.ndarray) else a)
-        if np.isnan(val) or np.isnan(exp) or (val == 0.0 and exp < 0.0):
-            return np.nan
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             return float(np.sign(val) * np.power(abs(val), exp))
     arr = np.asarray(a, dtype=float)

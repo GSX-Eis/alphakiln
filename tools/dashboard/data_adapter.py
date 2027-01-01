@@ -580,7 +580,11 @@ def _select_quantile_rows(
     if split_used != "full":
         split_q = _split_quantiles_from_metrics(split_stats.get("metrics") or {})
         return (split_q, f"split:{split_used}") if split_q else ([], f"split:{split_used}:unavailable")
-    q_rows = [dict(r) for r in f_q if horizon is None or int(r["horizon_bars"]) == int(horizon)]
+    q_rows = [
+        {k: v for k, v in r.items() if not (k in da._QUANTILE_COUNT_KEYS and v is None)}
+        for r in f_q
+        if horizon is None or int(r["horizon_bars"]) == int(horizon)
+    ]
     return q_rows, "split:full"
 
 
@@ -2159,9 +2163,12 @@ def _split_quantiles_from_metrics(metrics: Mapping[str, Any]) -> list[dict[str, 
         db = dirs.get(str(qk)) if isinstance(dirs.get(str(qk)), Mapping) else (b.get("direction") if isinstance(b.get("direction"), Mapping) else {})
         denom = db.get("denominator")
         raw_sample_count = rd["n_times"] if ("n_times" in rd and rd["n_times"] is not None) else rd.get("count")
-        rows.append({"quantile": int(qk), "mean_return_pct": rd.get("mean"), "median_return_pct": rd.get("median"),
-                     "positive_ratio": (float(db["up_count"]) / float(denom)) if denom and float(denom) > 0 and db.get("up_count") is not None else None,
-                     "sample_count": raw_sample_count, "quantile_status": "ok" if rd.get("reason") is None else rd.get("reason")})
+        row = {"quantile": int(qk), "mean_return_pct": rd.get("mean"), "median_return_pct": rd.get("median"),
+               "positive_ratio": (float(db["up_count"]) / float(denom)) if denom and float(denom) > 0 and db.get("up_count") is not None else None,
+               "quantile_status": "ok" if rd.get("reason") is None else rd.get("reason")}
+        if raw_sample_count is not None:
+            row["sample_count"] = raw_sample_count
+        rows.append(row)
     return rows
 
 

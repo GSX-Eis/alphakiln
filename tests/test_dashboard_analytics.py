@@ -1936,6 +1936,29 @@ def test_nere3718_p1_2_paired_spread_and_direction_priority_preserved() -> None:
             2.0, 1.5, 0.8, 0,
             id="single_row_legacy_missing_count_preserved",
         ),
+        pytest.param(
+            [
+                {"quantile": 1, "mean_return_pct": 2.0, "sample_count": None, "total_sample_count": 50},
+            ],
+            None, None, None, 0,
+            id="explicit_null_sample_count_does_not_fall_through",
+        ),
+        pytest.param(
+            [
+                {"quantile": 1, "mean_return_pct": 2.0},
+                {"quantile": 1, "sample_count": 0, "mean_return_pct": -10.0},
+            ],
+            2.0, None, None, 0,
+            id="excluded_zero_count_row_does_not_suppress_legacy_row",
+        ),
+        pytest.param(
+            [
+                {"quantile": 1, "mean_return_pct": 2.0},
+                {"quantile": 1, "sample_count": -10, "mean_return_pct": -10.0},
+            ],
+            2.0, None, None, 0,
+            id="excluded_negative_count_row_does_not_suppress_legacy_row",
+        ),
     ],
 )
 def test_nere3880_quantile_sample_count_conservation_and_non_fallthrough(
@@ -1948,13 +1971,25 @@ def test_nere3880_quantile_sample_count_conservation_and_non_fallthrough(
     assert da._quantile_row_sample_count({"sample_count": 0, "total_sample_count": 50}) == 0
     assert da._quantile_row_sample_count({"sample_count": -1, "total_sample_count": 50}) is None
     assert da._quantile_row_sample_count({"sample_count": float("nan"), "total_sample_count": 50}) is None
-    assert da._quantile_row_sample_count({"sample_count": None, "total_sample_count": 50}) == 50
+    assert da._quantile_row_sample_count({"sample_count": None, "total_sample_count": 50}) is None
+    assert da._quantile_row_sample_count({"total_sample_count": 50}) == 50
 
     row = da.compute_quantile_diagnostics(q_rows)["rows"][0]
     assert row["sample_count"] == exp_count
     assert (row["mean_return_pct"] is None) if exp_mean is None else (row["mean_return_pct"] == pytest.approx(exp_mean, abs=1e-12))
     assert (row["median_return_pct"] is None) if exp_med is None else (row["median_return_pct"] == pytest.approx(exp_med, abs=1e-12))
     assert (row["positive_ratio"] is None) if exp_pos is None else (row["positive_ratio"] == pytest.approx(exp_pos, abs=1e-12))
+
+    # Full-bar DuckDB fixed-column SQL NULL placeholders are stripped by adapter while preserving total_sample_count.
+    full_rows, _ = adapter._select_quantile_rows(
+        {},
+        [{"horizon_bars": 1, "quantile": 1, "mean_return_pct": 2.0, "sample_count": None, "total_sample_count": 50, "cross_section_count": None}],
+        "full",
+        1,
+    )
+    full_res = da.compute_quantile_diagnostics(full_rows)["rows"][0]
+    assert full_res["mean_return_pct"] == pytest.approx(2.0, abs=1e-12)
+    assert full_res["sample_count"] == 50
 
 
 @pytest.mark.parametrize(

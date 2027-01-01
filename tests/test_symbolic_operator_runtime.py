@@ -1473,3 +1473,9 @@ def test_nere3880_power_signed_semantics_ndarray_and_zero_negative_exp() -> None
     exec(runtime_source_for_operators({"power"}), compiled_ns)
     assert np.isnan(compiled_ns["power"](0.0, -1.0))
     np.testing.assert_allclose(compiled_ns["power"](np.array([-2.0, 2.0]), 2.0), arr_sq, atol=1e-12, rtol=0.0)
+    for base in (-1.0, 1.0):
+        assert ops.power(np.array([base]), np.nan)[0] == base
+        assert ops.power(base, np.nan) == base
+        assert compiled_ns["power"](base, np.nan) == base
+    assert np.isnan(ops.power(2.0, np.nan))
+    assert np.isnan(ops.power(np.nan, 0.0))
