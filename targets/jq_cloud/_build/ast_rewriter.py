@@ -74,6 +74,8 @@ def _collect_module_named_exprs(node: ast.AST) -> Iterator[str]:
 def _collect_global_written_bindings(
     tree: ast.Module,
     root_scope: symtable.SymbolTable | None,
+    *,
+    include_imports: bool = True,
 ) -> set[str]:
     """Collect module names written only via ``global`` declarations in nested scopes."""
     top = root_scope or symtable.symtable(ast.unparse(tree), "<factor>", "exec")
@@ -83,7 +85,11 @@ def _collect_global_written_bindings(
         scope = stack.pop()
         for symbol in scope.get_symbols():
             name = symbol.get_name()
-            if symbol.is_declared_global() and symbol.is_assigned() and not _is_dunder(name):
+            if (
+                symbol.is_declared_global()
+                and (symbol.is_assigned() or (include_imports and symbol.is_imported()))
+                and not _is_dunder(name)
+            ):
                 written.add(name)
         stack.extend(scope.get_children())
     return written

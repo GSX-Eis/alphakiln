@@ -21,6 +21,7 @@ from typing import Any, Dict, List
 
 from targets.jq_cloud._build.py36_compat import (
     has_future_annotations,
+    iter_ambiguous_annotation_issues,
     iter_pep604_union_nodes,
 )
 
@@ -45,6 +46,8 @@ def _parse_py36(source: str, label: str, *, compiled: bool = False) -> Dict[str,
             False,
             f"{label}: future annotations require Python 3.7+ (line {future_line})",
         )
+    for issue in iter_ambiguous_annotation_issues(tree):
+        return _check("python36_syntax", False, f"{label}: {issue}")
     if compiled:
         for part in iter_pep604_union_nodes(tree):
             return _check(

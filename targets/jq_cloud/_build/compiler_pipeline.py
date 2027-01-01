@@ -44,7 +44,11 @@ from targets.jq_cloud._build.assembler import (
     compose_strategy_entry_block,
     compose_mapping_block,
 )
-from targets.jq_cloud._build.import_inliner import inline_factors_imports, strip_package_imports
+from targets.jq_cloud._build.import_inliner import (
+    inline_factors_imports,
+    strip_package_imports,
+    validate_cross_factor_bindings,
+)
 from targets.jq_cloud._build.ast_rewriter import rename_top_level_functions
 
 
@@ -1735,6 +1739,7 @@ def select_and_prepare_factors(specs: List[Dict[str, Any]], selected: Optional[L
             'contract_error': sp.get('contract_error'),
             'symbolic_declared_fields': sp.get('symbolic_declared_fields', set()),
         })
+    validate_cross_factor_bindings([(item["class_name"], item["code"]) for item in chosen])
     for item in chosen:
         item["code"] = ensure_py36_compatibility(
             item["code"], source_label=item["class_name"], reserved_names=bundle_reserved,
@@ -1868,6 +1873,9 @@ def render_single_file_strategy(context: Dict[str, Any], *, entry_block: Optiona
         )
     )
     parts.append("")
+    validate_cross_factor_bindings([
+        (f"factor_block_{idx}", blk) for idx, blk in enumerate(context["factor_blocks"])
+    ])
     futures = {}
     for blk in context["factor_blocks"]:
         tree = ast.parse(blk)

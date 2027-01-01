@@ -34,6 +34,13 @@ class _ScopeFrame:
                 self.typing_modules.discard(name)
         self.bound.update(b); self.symbols.update(ts); self.typing_modules.update(tm)
 
+    def copy(self) -> "_ScopeFrame":
+        return _ScopeFrame(set(self.bound), dict(self.symbols), set(self.typing_modules), self.is_class, set(self.available_now), set(self.defined_later))
+
+    def assign_from(self, other: "_ScopeFrame") -> None:
+        self.bound, self.symbols, self.typing_modules = set(other.bound), dict(other.symbols), set(other.typing_modules)
+        self.available_now, self.defined_later = set(other.available_now), set(other.defined_later)
+
 
 def annotation_fields(tree: ast.AST) -> Iterator[Tuple[ast.AST, str]]:
     """Yield ``(node, field_name)`` pairs for all AST annotation slots."""
@@ -58,6 +65,83 @@ def _is_tc_guard(test: ast.expr, tm: Set[str]) -> bool:
     )
 
 
+def _eval_static_condition(test: ast.expr, tm: Set[str], *, include_tc: bool = False) -> Optional[bool]:
+    """Evaluate compile-time constant conditions (``True``/``False``/``TYPE_CHECKING`` and boolean ops)."""
+    if _is_tc_guard(test, tm):
+        return True if include_tc else False
+    if isinstance(test, ast.Constant) and isinstance(test.value, (bool, int, float, str, bytes, type(None))):
+        return bool(test.value)
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        inner = _eval_static_condition(test.operand, tm, include_tc=include_tc)
+        return None if inner is None else (not inner)
+    if isinstance(test, ast.BoolOp):
+        vals = [_eval_static_condition(v, tm, include_tc=include_tc) for v in test.values]
+        if isinstance(test.op, ast.And):
+            return False if any(v is False for v in vals) else (True if all(v is True for v in vals) else None)
+        if isinstance(test.op, ast.Or):
+            return True if any(v is True for v in vals) else (False if all(v is False for v in vals) else None)
+    return None
+
+
+def _has_bitor(expr: ast.expr) -> bool:
+    return any(isinstance(n, ast.BinOp) and isinstance(n.op, ast.BitOr) for n in ast.walk(expr))
+
+
+def _join_scope_frames(branch_frames: List[_ScopeFrame], outer_view: _ScopeFrame) -> _ScopeFrame:
+    """Join branch scope frames, marking value/special-form vs type conflicts as ``ambiguous``."""
+    if len(branch_frames) == 1:
+        return branch_frames[0].copy()
+    out = _ScopeFrame(
+        bound=set().union(*(f.bound for f in branch_frames)),
+        is_class=branch_frames[0].is_class,
+        available_now=set().union(*(f.available_now for f in branch_frames)),
+        defined_later=set.intersection(*(f.defined_later for f in branch_frames)),
+    )
+    all_names = set().union(*(f.symbols.keys() for f in branch_frames), *(f.typing_modules for f in branch_frames))
+    for name in all_names:
+        kinds = [
+            f.symbols[name] if name in f.symbols else (None if name in f.bound else outer_view.symbols.get(name))
+            for f in branch_frames
+        ]
+        uniq = set(kinds)
+        if len(uniq) == 1:
+            k = next(iter(uniq))
+            if k is not None:
+                out.symbols[name] = k
+                if k in _TYPING_MODULES:
+                    out.typing_modules.add(name)
+        elif uniq <= _TYPING_MODULES:
+            out.typing_modules.add(name)
+            out.symbols[name] = "typing_extensions"
+        elif uniq & ({"Literal", "Annotated", "value", "ambiguous"} | _TYPING_MODULES):
+            out.symbols[name] = "ambiguous"
+        elif "type" in uniq:
+            out.symbols[name] = "type"
+    return out
+
+
+def legacy_typing_shim_binding(stmt: ast.stmt) -> Optional[Tuple[str, str]]:
+    """Return ``(local_name, form_name)`` if *stmt* is ``_legacy_typing_imports``'s ``try/except`` shim."""
+    if not isinstance(stmt, ast.Try):
+        return None
+    t_body = [s for s in stmt.body if not isinstance(s, ast.Pass)]
+    if not (len(t_body) == 1 and isinstance(t_body[0], ast.ImportFrom)
+            and t_body[0].level == 0 and t_body[0].module == "typing" and len(t_body[0].names) == 1
+            and t_body[0].names[0].name in _SPECIAL_FORMS and len(stmt.handlers) == 1
+            and isinstance(stmt.handlers[0].type, ast.Name) and stmt.handlers[0].type.id == "ImportError"
+            and all(isinstance(s, ast.Pass) for s in stmt.orelse)
+            and all(isinstance(s, ast.Pass) for s in stmt.finalbody)):
+        return None
+    alias = t_body[0].names[0]
+    local = alias.asname or alias.name
+    h_body = [s for s in stmt.handlers[0].body if not isinstance(s, ast.Pass)]
+    if (len(h_body) == 2 and isinstance(h_body[0], ast.ClassDef) and h_body[0].name == local
+            and isinstance(h_body[1], ast.Assign) and len(h_body[1].targets) == 1
+            and isinstance(h_body[1].targets[0], ast.Name) and h_body[1].targets[0].id == local):
+        return local, alias.name
+    return None
+
+
 def _collect_bindings(stmts: Iterable[ast.stmt], tm_hint: Optional[Set[str]] = None, *, include_tc: bool = False, visible: Optional[_ScopeFrame] = None) -> Tuple[Set[str], Dict[str, str], Set[str]]:
     frame, hint = _ScopeFrame(), set(tm_hint or ())
 
@@ -77,9 +161,18 @@ def _collect_bindings(stmts: Iterable[ast.stmt], tm_hint: Optional[Set[str]] = N
             return
         if isinstance(node, (ast.Lambda, ast.comprehension)) or (isinstance(node, ast.AnnAssign) and node.value is None):
             return
-        if isinstance(node, ast.If) and not include_tc and _is_tc_guard(node.test, hint | frame.typing_modules):
-            for child in node.orelse:
-                _walk(child)
+        if isinstance(node, ast.If):
+            cond = _eval_static_condition(node.test, hint | frame.typing_modules, include_tc=include_tc)
+            if cond is True:
+                for child in node.body:
+                    _walk(child)
+                return
+            if cond is False:
+                for child in node.orelse:
+                    _walk(child)
+                return
+        if isinstance(node, ast.Try) and (shim := legacy_typing_shim_binding(node)) is not None:
+            _add(shim[0]); frame.symbols[shim[0]] = shim[1]
             return
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             mod = getattr(node, "module", "") or ""
@@ -138,6 +231,8 @@ def _special_form_kind(expr: ast.expr, view: _ScopeFrame) -> Optional[str]:
     if isinstance(expr, ast.Attribute) and expr.attr in _SPECIAL_FORMS and isinstance(expr.value, ast.Name):
         if expr.value.id in view.typing_modules or (expr.value.id in _TYPING_MODULES and expr.value.id not in view.bound):
             return expr.attr
+        if view.symbols.get(expr.value.id) == "ambiguous":
+            return "ambiguous"
     return None
 
 
@@ -145,7 +240,7 @@ def _iter_type_subexpressions(expr: ast.expr, view: _ScopeFrame) -> Iterator[ast
     yield expr
     if isinstance(expr, ast.Subscript):
         kind = _special_form_kind(expr.value, view)
-        if kind in {"Literal", "value"}:
+        if kind in {"Literal", "value", "ambiguous"}:
             return
         if kind == "Annotated":
             first = expr.slice.elts[0] if isinstance(expr.slice, ast.Tuple) and expr.slice.elts else (None if isinstance(expr.slice, ast.Tuple) else expr.slice)
@@ -158,40 +253,121 @@ def _iter_type_subexpressions(expr: ast.expr, view: _ScopeFrame) -> Iterator[ast
 
 def _walk_scoped_annotations(tree: ast.AST, callback: Callable[[ast.AST, str, _ScopeFrame], None]) -> None:
     frames: List[_ScopeFrame] = []
+    try_types = tuple(c for c in (ast.Try, getattr(ast, "TryStar", None)) if c)
 
-    def _visit(stmts: List[ast.stmt], frame: _ScopeFrame, *, seq_shadow: bool) -> None:
+    def _apply_bindings(stmts_in: List[ast.stmt], target_frame: _ScopeFrame, *, seq_shadow: bool) -> None:
+        outer = _resolve_scope(frames)
+        b, ts, tm = _collect_bindings(stmts_in, outer.typing_modules, visible=outer)
+        if seq_shadow:
+            target_frame.merge(b, ts, tm)
+        target_frame.available_now.update(b)
+        target_frame.defined_later.difference_update(b)
+
+    def _visit_branch(stmts: List[ast.stmt], branch_frame: _ScopeFrame, *, seq_shadow: bool, emit: bool = True) -> _ScopeFrame:
+        saved = frames[-1]
+        frames[-1] = branch_frame
+        try:
+            _visit(stmts, branch_frame, seq_shadow=seq_shadow, emit=emit)
+        finally:
+            frames[-1] = saved
+        return branch_frame
+
+    def _visit(stmts: List[ast.stmt], frame: _ScopeFrame, *, seq_shadow: bool, emit: bool = True) -> None:
         for stmt in stmts:
             if isinstance(stmt, ast.AnnAssign) and stmt.annotation is not None:
-                callback(stmt, "annotation", _resolve_scope(frames))
+                if emit:
+                    callback(stmt, "annotation", _resolve_scope(frames))
+                _apply_bindings([stmt], frame, seq_shadow=seq_shadow)
             elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                outer = _resolve_scope(frames)
-                all_args = [*getattr(stmt.args, "posonlyargs", ()), *stmt.args.args, *stmt.args.kwonlyargs, *(a for a in (stmt.args.vararg, stmt.args.kwarg) if a)]
-                for arg in all_args:
-                    if arg.annotation is not None:
-                        callback(arg, "annotation", outer)
-                if stmt.returns is not None:
-                    callback(stmt, "returns", outer)
-                params = {a.arg for a in all_args}
-                fn_b = _collect_bindings(stmt.body)[0]
-                frames.append(_ScopeFrame(fn_b | params, {p: "value" for p in params}, set(), False, set(params), set(fn_b)))
-                _visit(stmt.body, frames[-1], seq_shadow=True)
-                frames.pop()
+                if emit:
+                    outer = _resolve_scope(frames)
+                    all_args = [*getattr(stmt.args, "posonlyargs", ()), *stmt.args.args, *stmt.args.kwonlyargs, *(a for a in (stmt.args.vararg, stmt.args.kwarg) if a)]
+                    for arg in all_args:
+                        if arg.annotation is not None:
+                            callback(arg, "annotation", outer)
+                    if stmt.returns is not None:
+                        callback(stmt, "returns", outer)
+                    params = {a.arg for a in all_args}
+                    fn_b = _collect_bindings(stmt.body)[0]
+                    frames.append(_ScopeFrame(fn_b | params, {p: "value" for p in params}, set(), False, set(params), set(fn_b)))
+                    _visit(stmt.body, frames[-1], seq_shadow=True, emit=True)
+                    frames.pop()
+                _apply_bindings([stmt], frame, seq_shadow=seq_shadow)
             elif isinstance(stmt, ast.ClassDef):
-                frames.append(_ScopeFrame(is_class=True, defined_later=_collect_bindings(stmt.body)[0]))
-                _visit(stmt.body, frames[-1], seq_shadow=True)
-                frames.pop()
+                if emit:
+                    frames.append(_ScopeFrame(is_class=True, defined_later=_collect_bindings(stmt.body)[0]))
+                    _visit(stmt.body, frames[-1], seq_shadow=True, emit=True)
+                    frames.pop()
+                _apply_bindings([stmt], frame, seq_shadow=seq_shadow)
+            elif isinstance(stmt, ast.If):
+                cond = _eval_static_condition(stmt.test, _resolve_scope(frames).typing_modules)
+                if cond is not None:
+                    _visit(stmt.body if cond else stmt.orelse, frame, seq_shadow=seq_shadow, emit=emit)
+                else:
+                    b_f = _visit_branch(stmt.body, frame.copy(), seq_shadow=seq_shadow, emit=emit)
+                    e_f = _visit_branch(stmt.orelse, frame.copy(), seq_shadow=seq_shadow, emit=emit)
+                    frame.assign_from(_join_scope_frames([b_f, e_f], _resolve_scope(frames[:-1])))
+            elif isinstance(stmt, try_types):
+                if (shim := legacy_typing_shim_binding(stmt)) is not None:
+                    frame.merge({shim[0]}, {shim[0]: shim[1]}, set())
+                    frame.available_now.add(shim[0]); frame.defined_later.discard(shim[0])
+                    continue
+                outer_view = _resolve_scope(frames[:-1])
+                compound_cf = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, *try_types, *(c for c in (getattr(ast, "Match", None),) if c))
+                t_frame, exc_states, fell_through = frame.copy(), [], True
+                for sub in stmt.body:
+                    avail = outer_view.available_now | t_frame.available_now
+                    infallible = isinstance(sub, ast.Pass) or (
+                        isinstance(sub, ast.Assign) and all(isinstance(t, ast.Name) for t in sub.targets)
+                        and (isinstance(sub.value, ast.Constant) or (isinstance(sub.value, ast.Name) and sub.value.id in avail))
+                    )
+                    if not infallible:
+                        exc_states.append(t_frame.copy())
+                    _visit_branch([sub], t_frame, seq_shadow=seq_shadow, emit=emit)
+                    if isinstance(sub, compound_cf):
+                        exc_states.append(t_frame.copy())
+                    if isinstance(sub, ast.Raise):
+                        fell_through = False
+                        break
+                branches = []
+                if fell_through:
+                    if stmt.orelse:
+                        _visit_branch(stmt.orelse, t_frame, seq_shadow=seq_shadow, emit=emit)
+                    branches.append(t_frame)
+                exc_entry = _join_scope_frames(exc_states, outer_view) if exc_states else None
+                for h in stmt.handlers:
+                    hf = (exc_entry if exc_entry is not None else frame).copy()
+                    if h.name:
+                        hf.merge({h.name}, {h.name: "value"}, set()); hf.available_now.add(h.name); hf.defined_later.discard(h.name)
+                    _visit_branch(h.body, hf, seq_shadow=seq_shadow, emit=emit)
+                    if exc_entry is not None:
+                        branches.append(hf)
+                post_frame = _join_scope_frames(branches, outer_view) if branches else (exc_entry.copy() if exc_entry is not None else frame.copy())
+                if stmt.finalbody:
+                    if emit:
+                        f_inputs = [*branches, *([exc_entry] if exc_entry is not None else [])]
+                        f_frame = _join_scope_frames(f_inputs, outer_view) if f_inputs else post_frame.copy()
+                        _visit_branch(stmt.finalbody, f_frame, seq_shadow=seq_shadow, emit=True)
+                    _visit_branch(stmt.finalbody, post_frame, seq_shadow=seq_shadow, emit=False)
+                frame.assign_from(post_frame)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+                bf = frame.copy()
+                if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                    _apply_bindings([ast.Assign(targets=[stmt.target], value=ast.Constant(value=None))], bf, seq_shadow=seq_shadow)
+                _visit_branch(stmt.body, bf, seq_shadow=seq_shadow, emit=emit)
+                branches = [frame.copy(), bf] + ([_visit_branch(stmt.orelse, frame.copy(), seq_shadow=seq_shadow, emit=emit)] if stmt.orelse else [])
+                frame.assign_from(_join_scope_frames(branches, _resolve_scope(frames[:-1])))
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                _apply_bindings([ast.Assign(targets=[it.optional_vars], value=ast.Constant(value=None)) for it in stmt.items if it.optional_vars is not None], frame, seq_shadow=seq_shadow)
+                _visit(stmt.body, frame, seq_shadow=seq_shadow, emit=emit)
+            elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+                branches = [frame.copy()]
+                for case in stmt.cases:
+                    cf = frame.copy(); _apply_bindings([case], cf, seq_shadow=seq_shadow)
+                    branches.append(_visit_branch(case.body, cf, seq_shadow=seq_shadow, emit=emit))
+                frame.assign_from(_join_scope_frames(branches, _resolve_scope(frames[:-1])))
             else:
-                blocks = (([stmt.body] if not _is_tc_guard(stmt.test, frame.typing_modules) else []) + [stmt.orelse]) if isinstance(stmt, ast.If) else (
-                    [blk for blk in (getattr(stmt, a, None) for a in ("body", "orelse", "finalbody")) if isinstance(blk, list)]
-                    + [item.body for grp in ("handlers", "cases") for item in (getattr(stmt, grp, ()) or ())]
-                )
-                for blk in blocks:
-                    _visit(blk, frame, seq_shadow=seq_shadow)
-            b, ts, tm = _collect_bindings([stmt], frame.typing_modules, visible=_resolve_scope(frames))
-            if seq_shadow:
-                frame.merge(b, ts, tm)
-            frame.available_now.update(b)
-            frame.defined_later.difference_update(b)
+                _apply_bindings([stmt], frame, seq_shadow=seq_shadow)
 
     if isinstance(tree, ast.Module):
         frames.append(_ScopeFrame(defined_later=_collect_bindings(tree.body)[0]))
@@ -207,6 +383,26 @@ def iter_pep604_union_nodes(tree: ast.AST) -> Iterator[ast.BinOp]:
     found: List[ast.BinOp] = []
     _walk_scoped_annotations(tree, lambda o, f, v: found.extend(p for p in _iter_type_subexpressions(getattr(o, f), v) if isinstance(p, ast.BinOp) and isinstance(p.op, ast.BitOr)))
     yield from found
+
+
+def iter_ambiguous_annotation_issues(tree: ast.AST) -> List[str]:
+    """Return source-located diagnostics for conditional alias ambiguity in ``|`` annotation subscripts."""
+    issues: List[str] = []
+
+    def _check_ann(owner: ast.AST, field_name: str, view: _ScopeFrame) -> None:
+        for sub in _iter_type_subexpressions(getattr(owner, field_name), view):
+            if (
+                isinstance(sub, ast.Subscript)
+                and _special_form_kind(sub.value, view) == "ambiguous"
+                and _has_bitor(sub.slice)
+            ):
+                issues.append(
+                    f"line {sub.lineno}: ambiguous annotation alias '{ast.unparse(sub.value)}' "
+                    "across conditional branches cannot be safely lowered with '|'"
+                )
+
+    _walk_scoped_annotations(tree, _check_ann)
+    return list(dict.fromkeys(issues))
 
 
 def source_names(tree: ast.Module) -> Set[str]:
@@ -261,6 +457,14 @@ def _rewrite_annotations_in_tree(tree: ast.Module, *, rewrite_pep585: bool, rewr
                         for ref in ast.walk(value):
                             if isinstance(ref, ast.Name) and isinstance(ref.ctx, ast.Load):
                                 _tx(ref, non_bare=True)
+                if kind == "ambiguous":
+                    expr.value = _tx(expr.value, non_bare=True)
+                    if rewrite_pep604 and _has_bitor(expr.slice):
+                        diagnostics.append(
+                            f"line {expr.lineno}: ambiguous annotation alias '{ast.unparse(expr.value)}' "
+                            "across conditional branches cannot be safely lowered with '|'"
+                        )
+                    return expr
                 if kind in {"Literal", "value"}:
                     expr.value = _tx(expr.value, non_bare=True)
                     return expr
@@ -378,6 +582,7 @@ def _collect_ast_py36_issues(tree: ast.AST, *, include_annotations: bool = True)
             if isinstance(p, ast.Subscript) and isinstance(p.value, ast.Name) and p.value.id in _PEP585_BUILTINS and p.value.id not in v.bound
         ))
         issues.extend(f"line {p.lineno}: PEP 604 union '|' in annotation requires Python 3.10+" for p in iter_pep604_union_nodes(tree))
+        issues.extend(iter_ambiguous_annotation_issues(tree))
     return list(dict.fromkeys(issues))
 
 
