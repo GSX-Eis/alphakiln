@@ -2775,3 +2775,32 @@ def test_quality_scan_preserves_prejoin_verdict(duplicate):
         report = rec.reconcile_table(target, legacy, spec)
     assert report.passed is False
     assert report.reasons == (["duplicate_join_keys"] if duplicate else ["empty_overlap"])
+
+
+@pytest.mark.parametrize("bool_side", ["legacy", "target"])
+@pytest.mark.parametrize("early_exit", ["normal", "empty_overlap", "duplicate_join_keys"])
+def test_nere3881_single_table_and_target_physical_bool_rejected_upfront(
+    bool_side: str, early_exit: str
+) -> None:
+    """NERE-3881 #23: physical BOOLEAN value columns fail closed before _numeric_quality or early exits."""
+    spec = rec.ReconcileSpec(
+        "main.t", "main.l", None, None, ("k",), value_columns=(("amount", "cash"),),
+    )
+    with duckdb.connect(":memory:") as t_conn, duckdb.connect(":memory:") as l_conn:
+        t_type = "BOOLEAN" if bool_side == "target" else "DOUBLE"
+        l_type = "BOOLEAN" if bool_side == "legacy" else "DOUBLE"
+        t_val = "TRUE" if bool_side == "target" else "1.0"
+        l_val = "TRUE" if bool_side == "legacy" else "1.0"
+        t_conn.execute(f"CREATE TABLE main.t (k VARCHAR, amount {t_type})")
+        l_conn.execute(f"CREATE TABLE main.l (k VARCHAR, cash {l_type})")
+        if early_exit == "normal":
+            t_conn.execute(f"INSERT INTO main.t VALUES ('A', {t_val})")
+            l_conn.execute(f"INSERT INTO main.l VALUES ('A', {l_val})")
+        elif early_exit == "empty_overlap":
+            t_conn.execute(f"INSERT INTO main.t VALUES ('A', {t_val})")
+        else:
+            t_conn.execute(f"INSERT INTO main.t VALUES ('A', {t_val}), ('A', {t_val})")
+            l_conn.execute(f"INSERT INTO main.l VALUES ('A', {l_val}), ('A', {l_val})")
+        expected_col = "amount" if bool_side == "target" else "cash"
+        with pytest.raises(ValueError, match=f"Boolean dtype not allowed in numeric column: '{expected_col}'"):
+            rec.reconcile_table(t_conn, l_conn, spec)

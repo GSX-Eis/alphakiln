@@ -128,7 +128,14 @@ def _append_versions(con: duckdb.DuckDBPyConnection, csv_path: str | Path) -> No
 
     # Derive all optional columns from DIVIDEND_COLUMNS single source of truth.
     casts = ", ".join(
-        f"TRY_CAST({name} AS {dtype}) AS {name}" if name in raw_cols else f"NULL::{dtype} AS {name}"
+        (
+            "NULLIF(TRIM(TRY_CAST(stock_code AS VARCHAR), "
+            "' ' || chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || chr(12288)), '') AS stock_code"
+            if name == "stock_code"
+            else f"TRY_CAST({name} AS {dtype}) AS {name}"
+        )
+        if name in raw_cols
+        else f"NULL::{dtype} AS {name}"
         for name, dtype in DIVIDEND_COLUMNS.items()
     )
     src_id_expr = (
@@ -186,8 +193,21 @@ def import_dividend_events(db_path: str | Path, csv_path: str | Path) -> tuple[i
             SEMI JOIN _div_batch USING ({_EVENT})
             QUALIFY row_number() OVER (
                 PARTITION BY {_EVENT}
-                ORDER BY implementation_pub_date DESC NULLS LAST, source_record_id DESC NULLS LAST,
-                         bonus_cancel_pub_date DESC NULLS LAST, version_key DESC
+                ORDER BY GREATEST(
+                             implementation_pub_date,
+                             bonus_cancel_pub_date,
+                             shareholders_plan_pub_date,
+                             board_plan_pub_date
+                         ) DESC NULLS LAST,
+                         CASE
+                             WHEN bonus_cancel_pub_date IS NOT NULL THEN 4
+                             WHEN implementation_pub_date IS NOT NULL THEN 3
+                             WHEN shareholders_plan_pub_date IS NOT NULL THEN 2
+                             WHEN board_plan_pub_date IS NOT NULL THEN 1
+                             ELSE 0
+                         END DESC,
+                         source_record_id DESC NULLS LAST,
+                         version_key DESC
             ) = 1
         """).fetchone()[0]
         after, stocks = con.execute(
