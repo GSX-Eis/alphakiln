@@ -29,8 +29,17 @@ from .factor_loader import cross_sectional_zscore
 from .utils import format_rebalance_date, parse_rebalance_freq
 
 
-_CACHE_KEY_VERSION = 4
+_CACHE_KEY_VERSION = 5
 _CACHE_SCHEMA_VERSION = 6
+_EW_BENCHMARK_STRIPPED_TOP_KEYS = (
+    "strict_max_actual_holdings",
+    "banding",
+    "tranches",
+    "weighting",
+    "partial_rebalance",
+    "liquidity_cap",
+    "risk_overlay",
+)
 
 
 def _frame_digest(frame: Optional[pd.DataFrame]) -> str:
@@ -275,9 +284,18 @@ def _run_one(
     top_cfg["all_equal_weight"] = all_equal_weight
     top_cfg.pop("score_decay", None)
     if all_equal_weight:
-        # EW intentionally assigns a common score to every eligible name; the
-        # candidate's anti-tie quality gate is not applicable to that reference.
+        # Equal-weight benchmarks are pure long-only full-pool references under
+        # the candidate's calendar, tradability, and cost/slippage assumptions.
+        top_cfg["allow_short"] = False
         top_cfg["selection_quality"] = {"enabled": False}
+        raw_plugin = top_cfg.pop("strategy_plugin", None)
+        if isinstance(raw_plugin, Mapping) and raw_plugin.get("rebalance_dates_source"):
+            top_cfg["strategy_plugin"] = {
+                "rebalance_dates_source": raw_plugin["rebalance_dates_source"]
+            }
+        for key in _EW_BENCHMARK_STRIPPED_TOP_KEYS:
+            top_cfg.pop(key, None)
+        runner_config.pop("liquidity_cap", None)
     runner_kwargs: Dict[str, Any] = {"tradeability_cache": tradeability_cache, "frequency": frequency}
     if slot is not None:
         runner_kwargs["slot"] = slot

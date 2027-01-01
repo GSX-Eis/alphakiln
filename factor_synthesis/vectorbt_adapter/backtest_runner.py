@@ -230,7 +230,12 @@ class VectorBTBacktestRunner:
         self.buy_cost_rate, self.sell_cost_rate = self._slot_provider.resolve_cost_rates(top_k_cfg)
         self.cost_rate = self.buy_cost_rate
         self.slippage = self._slot_provider.resolve_slippage(top_k_cfg)
-        self.allow_short = self._slot_provider.resolve_allow_short(top_k_cfg)
+        self.all_equal_weight = bool(top_k_cfg.get("all_equal_weight", False))
+        self.allow_short = (
+            False
+            if self.all_equal_weight
+            else self._slot_provider.resolve_allow_short(top_k_cfg)
+        )
         self.benchmark_instrument = self._slot_provider.resolve_benchmark_instrument(top_k_cfg)
         self._last_order_fees: Optional[pd.DataFrame] = None
         self._last_call_seq: Optional[np.ndarray] = None
@@ -248,7 +253,6 @@ class VectorBTBacktestRunner:
             top_k_cfg.get("pretrade_fixed_targets", False)
         )
         self.score_source = parse_score_source(top_k_cfg.get("score_source", "bundle"))
-        self.all_equal_weight = bool(top_k_cfg.get("all_equal_weight", False))
         strategy_cfg = top_k_cfg.get("strategy_plugin") or {}
         if not isinstance(strategy_cfg, dict):
             raise ValueError("top_k_strategy.strategy_plugin must be an object")

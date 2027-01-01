@@ -38,7 +38,7 @@ from utils.strategy_kernel import (
 from utils.output_paths import open_diagnostic
 
 from ..portfolio_policy import SharedPortfolioPolicy
-from ..slot_provider import validate_max_weight
+from ..slot_provider import apply_magnitude_caps, validate_max_weight
 from ..utils import parse_score_source, parse_weighting_scheme
 from .vectorized_scoring import (
     CS_PREPROCESS_METHODS as _CS_PREPROCESS_METHODS,
@@ -127,57 +127,20 @@ def select_with_overlays(
 def apply_max_weight_cap(
     weights: Dict[str, float], max_weight: float
 ) -> Dict[str, float]:
-    """Cap each weight at max_weight, permanently locking capped names.
+    """Cap each weight's magnitude at ``max_weight`` via same-sign water-filling.
 
-    Excess above ``max_weight`` is redistributed proportionally only to unlocked
-    positive-weight names. When no unlocked positive-weight names remain (e.g.,
-    zero weights or ``max_weight * n_pos < 1``), redistribution stops and any
-    unallocated weight remains in cash (``sum < 1``).
+    Delegates to :func:`apply_magnitude_caps` so long and short books obey the
+    same symmetric ``|w_i| <= max_weight`` contract: excess above ``max_weight``
+    is redistributed proportionally only to unlocked same-sign names with
+    remaining headroom, and any unallocated weight remains in cash.
     """
     cap = validate_max_weight(max_weight)
     if cap is None:
         raise ValueError(f"max_weight must be positive and finite, got {max_weight!r}")
     if not weights:
         return {}
-
-    result = {stock: float(w) for stock, w in weights.items()}
-    if any(not math.isfinite(w) for w in result.values()):
-        raise ValueError("apply_max_weight_cap received non-finite weights")
-    input_nonneg = all(w >= 0.0 for w in result.values())
-    input_total = sum(result.values())
-
-    locked: Set[str] = set()
-    for _ in range(len(result) + 1):
-        capped = [
-            s
-            for s, w in result.items()
-            if s not in locked and w > cap + 1e-12
-        ]
-        if not capped:
-            break
-        excess = sum(result[s] - cap for s in capped)
-        for s in capped:
-            result[s] = cap
-            locked.add(s)
-        uncapped = [s for s in result if s not in locked and result[s] > 0.0]
-        uncapped_total = sum(result[s] for s in uncapped)
-        if not uncapped or uncapped_total <= 0.0:
-            break
-        for s in uncapped:
-            result[s] += excess * (result[s] / uncapped_total)
-
-    if input_nonneg:
-        max_w = max(result.values())
-        total_w = sum(result.values())
-        if max_w > cap + 1e-9:
-            raise ValueError(
-                f"apply_max_weight_cap exceeded max_weight: {max_w} > {cap}"
-            )
-        if total_w > max(1.0, input_total) + 1e-9:
-            raise ValueError(
-                f"apply_max_weight_cap exceeded total weight bound: {total_w}"
-            )
-    return result
+    tol = min(1e-12, cap * 1e-12)
+    return apply_magnitude_caps(weights, dict.fromkeys(weights, cap), tol=tol)
 
 
 def blend_partial_rebalance(
@@ -2021,7 +1984,11 @@ def compute_target_weights(
             return 1.0
 
         def allow_short_only_exec(self) -> bool:
-            return bool(runner.allow_short and not runner.overlay_active)
+            return bool(
+                runner.allow_short
+                and not runner.overlay_active
+                and not getattr(runner, "all_equal_weight", False)
+            )
 
         def nav(self) -> float:
             val = sim_cash
@@ -2366,7 +2333,9 @@ def compute_target_weights(
         order_fees_arr,
         slippage=float(runner.slippage),
         init_cash=float(runner.init_cash),
-        allow_short=bool(runner.allow_short),
+        allow_short=bool(
+            runner.allow_short and not getattr(runner, "all_equal_weight", False)
+        ),
     )
     runner._last_order_fees = order_fees
     runner._execution_diagnostics = {
