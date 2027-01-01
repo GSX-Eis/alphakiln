@@ -583,26 +583,53 @@ class {cls_name}(FactorBase):
     assert 'class FactorAlpha(' in bundle_text and 'class FactorBeta(' in bundle_text
 
 
+@pytest.mark.parametrize(
+    ('case_id', 'src_a', 'src_b', 'entry_names'),
+    [
+        (
+            'internal_cls_vs_public_first_helper',
+            'class Helper: VAL = 2\nclass First(FactorBase):\n{c}    def calculate_factor(self, data): return Helper.VAL\n',
+            'class First_Helper(FactorBase):\n    VAL = 5\n{c}    def calculate_factor(self, data): return 5\n',
+            ('First', 'First_Helper'),
+        ),
+        (
+            'internal_cls_vs_public_ak_cls_name',
+            'class Helper: VAL = 2\nclass First(FactorBase):\n{c}    def calculate_factor(self, data): return Helper.VAL\n',
+            'class _ak_cls_First_Helper(FactorBase):\n    VAL = 5\n{c}    def calculate_factor(self, data): return 5\n',
+            ('First', '_ak_cls_First_Helper'),
+        ),
+        (
+            'helper_fn_vs_public_first_helper',
+            'def Helper(): return 2\nclass First(FactorBase):\n{c}    def calculate_factor(self, data): return Helper()\n',
+            'class First_Helper(FactorBase):\n{c}    def calculate_factor(self, data): return 5\n',
+            ('First', 'First_Helper'),
+        ),
+        (
+            'cross_factor_concatenated_prefix',
+            'x_y = 2\nclass First(FactorBase):\n{c}    def calculate_factor(self, data): return x_y\n',
+            'y = 5\nclass First_x(FactorBase):\n{c}    def calculate_factor(self, data): return y\n',
+            ('First', 'First_x'),
+        ),
+    ],
+)
 @pytest.mark.parametrize('reverse', [False, True])
-def test_internal_class_cannot_overwrite_public_entry(tmp_path, monkeypatch, reverse):
-    """NERE-3890 Gate 1 R1 P1-1 (I5): internal helper class never collides with another factor's public class."""
+def test_internal_class_cannot_overwrite_public_entry(tmp_path, monkeypatch, case_id, src_a, src_b, entry_names, reverse):
+    """NERE-3890 Gate 1 R1/R2 P1-1 (I5): cross-file reserved names prevent generated symbols from colliding with public entries or sibling prefixes."""
     import sys
     for name in ('factor_base', 'utils.factor_base', 'jq_adapter', 'utils.jq_adapter'):
         monkeypatch.setitem(sys.modules, name, sys.modules.get(name))
     a, b, out = (tmp_path / f'{s}.py' for s in ('a', 'b', 'bundle'))
     contract = '    FACTOR_CONTRACT = {"lookback_sessions": 2, "required_fields": ("close",)}\n'
     header = 'from utils.factor_base import FactorBase\n'
-    a.write_text(header + 'class Helper: VAL = 2\nclass First(FactorBase):\n'
-                 + contract + '    def calculate_factor(self, data): return Helper.VAL\n')
-    b.write_text(header + 'class First_Helper(FactorBase):\n    VAL = 5\n'
-                 + contract + '    def calculate_factor(self, data): return 5\n')
+    a.write_text(header + src_a.format(c=contract))
+    b.write_text(header + src_b.format(c=contract))
     files = [str(b), str(a)] if reverse else [str(a), str(b)]
     assert builder.build_jq_strategy_main([
         '--public', '--factor-files', *files, '--single-file', '--out', str(out),
     ]) == 0
     ns = {'__name__': 'review_bundle'}
     exec(out.read_text(), ns)
-    assert tuple(ns[n].calculate_factor(None, None) for n in ('First', 'First_Helper')) == (2, 5)
+    assert tuple(ns[n].calculate_factor(None, None) for n in entry_names) == (2, 5), case_id
 
 
 def test_public_entries_in_one_source_share_class_identity(tmp_path, monkeypatch):

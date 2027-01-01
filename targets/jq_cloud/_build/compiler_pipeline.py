@@ -1696,8 +1696,10 @@ def normalize_legacy_symbolic_constants(source_code: str) -> str:
 
 
 def select_and_prepare_factors(specs: List[Dict[str, Any]], selected: Optional[List[str]], allowed_paths: Optional[Set[str]] = None) -> List[Dict[str, Any]]:
-    chosen = []
     want: Set[str] = set(selected) if selected else set(s['class_name'] for s in specs)
+    repo_root = Path(__file__).resolve().parents[3]
+    staged: List[tuple[Dict[str, Any], str]] = []
+    bundle_reserved: Set[str] = set()
     for sp in specs:
         if sp['class_name'] not in want:
             continue
@@ -1705,23 +1707,25 @@ def select_and_prepare_factors(specs: List[Dict[str, Any]], selected: Optional[L
         # Diagnose the original file before inlining and unparsing discard its line numbers.
         ensure_py36_compatibility(code, source_label=Path(sp['module_file']).name)
         # Phase 1: inline factors.* dependencies and strip utils.* imports
-        repo_root = Path(__file__).resolve().parents[3]
         code = inline_factors_imports(code, repo_root, included_paths=set(), allowed_paths=allowed_paths)
         # Drop demo/test helper functions before any further transforms
         code = strip_test_helpers(code)
         # Decouple verified read-only legacy symbolic class pass-through constants before prefix isolation.
         code = normalize_legacy_symbolic_constants(code)
+        bundle_reserved.add(sp['class_name'])
+        bundle_reserved.update(source_names(ast.parse(code)))
+        staged.append((sp, code))
+    chosen = []
+    for sp, code in staged:
         # Prefix-rename module bindings to avoid cross-file collisions in a single-file bundle.
         # A failed transform must not silently emit source with shared globals.
         try:
-            code = rename_top_level_functions(code, sp['class_name'])
+            code = rename_top_level_functions(code, sp['class_name'], reserved_names=bundle_reserved)
         except Exception as exc:
             raise ValueError(
                 f"factor_namespace_isolation_failed for {sp['class_name']}: {exc}"
             ) from exc
-        # Normalize bracket indexer quotes to double quotes to avoid f-string outer-quote conflicts after AST unparse
-        # Example: f'... {df["code"]} ...' stays valid even if outer string uses single quotes
-        # Avoid naive global quote replacements that can corrupt f-strings
+        bundle_reserved.update(source_names(ast.parse(code)))
         chosen.append({
             'class_name': sp['class_name'],
             'code': code,
@@ -1731,12 +1735,9 @@ def select_and_prepare_factors(specs: List[Dict[str, Any]], selected: Optional[L
             'contract_error': sp.get('contract_error'),
             'symbolic_declared_fields': sp.get('symbolic_declared_fields', set()),
         })
-    reserved = set()
-    for item in chosen:
-        reserved.update(source_names(ast.parse(item["code"])))
     for item in chosen:
         item["code"] = ensure_py36_compatibility(
-            item["code"], source_label=item["class_name"], reserved_names=reserved,
+            item["code"], source_label=item["class_name"], reserved_names=bundle_reserved,
         )
     return chosen
 
