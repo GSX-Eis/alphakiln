@@ -60,7 +60,7 @@ class TestDynamicBlendConfig:
         assert config.max_delta == 0.3
         assert config.lookback_window == 60
         assert config.use_icir is False
-        assert config.smoothing_scale == 0.1
+        assert config.smoothing_scale is None
         assert config.min_samples == 20
     
     def test_valid_custom_config(self):
@@ -107,6 +107,11 @@ class TestDynamicBlendConfig:
         with pytest.raises(ValueError, match="lookback_window must be >= 1"):
             DynamicBlendConfig(lookback_window=0)
     
+    @pytest.mark.parametrize("value", [True, np.bool_(True)])
+    def test_smoothing_scale_rejects_bool(self, value):
+        with pytest.raises(ValueError, match="smoothing_scale"):
+            DynamicBlendConfig(use_icir=True, smoothing_scale=value)
+
     def test_invalid_smoothing_scale(self):
         """Test that non-positive smoothing_scale raises error."""
         with pytest.raises(ValueError, match="smoothing_scale must be positive"):

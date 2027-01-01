@@ -933,3 +933,42 @@ def test_nere3612_c3_all_nonfinite_rows_preserve_insufficient_sample_contract(
     assert single_res["diagnostics_passed"] is True
     assert single_res["issues_found"] == []
 
+
+
+@pytest.mark.parametrize("rank", [False, True])
+@pytest.mark.parametrize("demean", [False, True])
+@pytest.mark.parametrize("standardize", [False, True])
+def test_target_switches_and_prefix(rank, demean, standardize):
+    from factor_synthesis.pipeline.preprocessing import (
+        apply_target_cs_preprocessing, _apply_target_cs_preprocessing_fallback,
+    )
+
+    index = pd.MultiIndex.from_product([pd.date_range("2026-01-05", periods=2), list("ABC")],
+                                       names=["date", "stock_code"])
+    y = pd.Series([4., 1., 2., -100., 100., 0.], index=index, name="target")
+    flags = (demean, rank, standardize)
+    actual = apply_target_cs_preprocessing(y, *flags)
+    fallback = _apply_target_cs_preprocessing_fallback(y, *flags, 1e-8, None)
+    pd.testing.assert_series_equal(actual, fallback)
+    pd.testing.assert_series_equal(actual.iloc[:3], apply_target_cs_preprocessing(y.iloc[:3], *flags))
+    expected = np.array([1., 1/3, 2/3]) if rank else y.iloc[:3].to_numpy()
+    if demean:
+        expected = expected - expected.mean()
+    if standardize:
+        expected = expected / expected.std(ddof=1)
+    np.testing.assert_allclose(actual.iloc[:3], expected, atol=1e-14)
+
+
+@pytest.mark.parametrize("icir,default", [(False, 0.1), (True, 0.5)])
+def test_blend_scale_defaults(icir, default):
+    index = pd.MultiIndex.from_product([pd.date_range("2026-01-05", periods=4), range(12)],
+                                       names=["date", "stock_code"])
+    rng = np.random.default_rng(3888)
+    y, ml, prior = [pd.Series(rng.normal(size=len(index)), index=index) for _ in range(3)]
+
+    def ratio(scale):
+        cfg = DynamicBlendConfig(min_samples=2, use_icir=icir, smoothing_scale=scale)
+        return compute_dynamic_blend_ratio(ml, prior, y, cfg).blend_ratio
+
+    assert ratio(None) == ratio(default)
+    assert abs(ratio(0.01) - ratio(100.0)) > 0.1

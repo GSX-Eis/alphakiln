@@ -48,6 +48,7 @@ class DCorPreSelectionStrategy(PreSelectionStrategy):
     """
     
     name = "dcor"
+    extra_keys = {"parallel"}
     
     def select(self, X: pd.DataFrame, y: pd.Series) -> List[str]:
         """

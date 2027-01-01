@@ -1343,3 +1343,19 @@ def test_resolve_runner_execution_legacy_override_vs_cn_equity_bars_strict_profi
         assert eff_jq.entry_price_field == "open"
         assert eff_jq.exit_price_field == "open"
 
+
+
+def test_signal_bar_timezone_and_off_grid():
+    from utils.execution_schedule import resolve_calendar_signal_bar
+    from utils.session_calendar import SessionCalendar
+
+    calendar = SessionCalendar("XSHG", "2026-01-05", "2026-01-09")
+
+    def prior(key, frequency="5min"):
+        return resolve_calendar_signal_bar(calendar, key, frequency=frequency, entry_offset_bars=1)
+
+    assert prior("2026-01-06", "1d") == "2026-01-05"
+    with pytest.raises(ValueError, match="timezone"):
+        prior("2026-01-06T09:35")
+    assert prior("2026-01-06T09:35+08:00") == prior("2026-01-06T01:35Z") == "2026-01-06T01:30:00+00:00"
+    assert prior("2026-01-06T09:36+08:00") == "2026-01-06T01:35:00+00:00"

@@ -94,7 +94,7 @@ class DCorCVPreSelectionStrategy(PreSelectionStrategy):
             "cv_initial_train_ratio": 0.5,
             "cv_holdout_ratio": 0.1,
             "min_abs_metric": 0.05,
-            "max_correlation": 0.5,
+            "metrics": {"max_correlation": 0.5},
             "fallback_top_n": 3
         }
     }
@@ -126,6 +126,10 @@ class DCorCVPreSelectionStrategy(PreSelectionStrategy):
     """
     
     name = "dcor_cv"
+    extra_keys = {
+        "parallel", "threshold_search_space", "cv_folds", "cv_metric", "cv_val_ratio",
+        "cv_initial_train_ratio", "cv_holdout_ratio", "min_abs_metric",
+    }
     
     # 默认阈值搜索空间
     DEFAULT_THRESHOLD_SPACE = [0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.10]

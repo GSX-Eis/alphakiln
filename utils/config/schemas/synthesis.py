@@ -128,7 +128,7 @@ class _DynamicBlendConfig(_StrictSynthesisModel):
     lookback_window: int = Field(default=60, gt=0)
     use_icir: bool = False
     correlation_aware: bool = False
-    smoothing_scale: float = Field(default=0.1, gt=0)
+    smoothing_scale: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     shrinkage: float = Field(default=0.5, ge=0, le=1)
     topk_ic_pct: float = Field(default=0.0, ge=0, lt=1)
     min_samples: int = Field(default=20, gt=0)
@@ -161,9 +161,44 @@ class FactorGroupConfig(_StrictSynthesisModel):
     description: str | None = None
     factors: list[str] = Field(min_length=1)
 
+PRESELECTION_METRICS = {
+    "ic_ir": {"min_abs_ic", "min_abs_ir", "min_abs_t_stat", "max_correlation"},
+    "dcor": {"min_abs_dcor", "max_correlation"},
+    "dcor_cv": {"max_correlation"},
+    "mi": {"min_mi", "max_correlation"},
+    "volatility_bucket_consensus": {"min_abs_ic", "min_regimes", "consensus_sign", "max_correlation"},
+}
+
+
+def validate_preselection_metrics(strategy: str, metrics: dict[str, Any]) -> None:
+    """Validate merged preset metrics and direct strategy inputs against the same keys."""
+    if not isinstance(metrics, dict):
+        raise ValueError("metrics must be a mapping")
+    allowed = PRESELECTION_METRICS.get(strategy, PRESELECTION_METRICS["ic_ir"])
+    unknown = metrics.keys() - allowed
+    if unknown:
+        raise ValueError(f"Unknown {strategy} metrics: {sorted(unknown)}")
+    for key, value in metrics.items():
+        if key == "consensus_sign":
+            if not isinstance(value, str):
+                raise ValueError("metrics.consensus_sign must be a string")
+        elif key == "max_correlation" and strategy == "volatility_bucket_consensus" and value is None:
+            # This strategy explicitly supports disabling the cap with null.
+            continue
+        elif isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value):
+            raise ValueError(f"metrics.{key} must be a finite number")
+
+
 class _PreSelectionConfig(_StrictSynthesisModel):
     enabled: bool = False
-    metrics: dict[Literal["min_abs_ic", "min_abs_ir", "min_abs_t_stat"], float | None] = Field(default_factory=dict)
+    strategy: str = "ic_ir"
+    fallback_top_n: int = Field(default=3, ge=0)
+    metrics: dict[str, float | str | None] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_metrics(self) -> _PreSelectionConfig:
+        validate_preselection_metrics(self.strategy, self.metrics)
+        return self
 
 
 _CV_METRICS = ("ic", "r2", "top_k", "topk_return", "sharpe", "topk_sharpe",

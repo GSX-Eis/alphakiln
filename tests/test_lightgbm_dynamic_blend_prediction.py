@@ -727,3 +727,36 @@ def test_winsorize_ignores_validation_label_gaps(gap_size, monkeypatch, _isolate
         lightgbm_method.DataConverter.convert_index_to_qlib_format(raw.index)
     )
     pd.testing.assert_series_equal(fitted[0], expected, check_exact=True, check_names=False)
+
+
+@pytest.mark.parametrize("method", ["lasso", "lightgbm"])
+@pytest.mark.parametrize("scale", [None, 0.1, 0.01, 100.0])
+def test_training_icir_scale(method, scale, tmp_path, _isolated_qlib_tracking, monkeypatch):
+    from factor_synthesis.pipeline import lasso_method, lightgbm_method
+
+    module = lasso_method if method == "lasso" else lightgbm_method
+    synth, panel, labels, _, _, start, end = _make_lgb_panel_and_labels()
+    options = dict(enabled=True, use_icir=True, min_samples=10, lookback_window=25)
+    if scale is not None:
+        options["smoothing_scale"] = scale
+    config = dict(method=method, target_period=1, _training_factor_names=["f_alpha", "f_beta"],
+                  blend_with_original_ratio=0.4, blend_weights={"f_prior": 1.0},
+                  dynamic_blend=options, lgb_n_estimators=8, lgb_n_jobs=1,
+                  lgb_min_child_samples=4, alpha=0.0001, use_cv=False)
+    compute = module.compute_dynamic_blend_ratio
+    seen = []
+
+    def capture(*args, **kwargs):
+        seen.append(kwargs["config"].smoothing_scale)
+        return compute(*args, **kwargs)
+
+    monkeypatch.setattr(module, "compute_dynamic_blend_ratio", capture)
+    if method == "lasso":
+        _, info = module.run_lasso_synthesis(synth, panel, labels, start, end, config)
+    else:
+        _, info = module.run_lightgbm_synthesis(synth, panel, labels, start, end, config, output_dir=str(tmp_path))
+    assert seen == [scale]
+    blend = info["blend_info"]
+    assert blend["dynamic_blend_enabled"]
+    diff = blend["prior_ic"] / (blend["prior_ic_std"] + 1e-8) - blend["ml_ic"] / (blend["ml_ic_std"] + 1e-8)
+    assert blend["blend_ratio_used"] == pytest.approx(0.5 + 0.3 * np.tanh(diff / (scale or 0.5)))

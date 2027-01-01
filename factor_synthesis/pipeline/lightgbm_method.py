@@ -1049,7 +1049,7 @@ def run_lightgbm_synthesis(
                         bias=dynamic_blend_cfg.get("bias", 0.0),
                         lookback_window=dynamic_blend_cfg.get("lookback_window", 60),
                         use_icir=dynamic_blend_cfg.get("use_icir", False),
-                        smoothing_scale=dynamic_blend_cfg.get("smoothing_scale", 0.1),
+                        smoothing_scale=dynamic_blend_cfg.get("smoothing_scale"),
                         min_samples=dynamic_blend_cfg.get("min_samples", 20),
                         correlation_aware=dynamic_blend_cfg.get("correlation_aware", False),
                         shrinkage=dynamic_blend_cfg.get("shrinkage", 0.5),

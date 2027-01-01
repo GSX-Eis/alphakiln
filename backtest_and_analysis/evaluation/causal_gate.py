@@ -246,6 +246,8 @@ def _gate_windows(factor: Any, years: float | Literal["full"]) -> list[_GateWind
     """Plan every retry against the same original session calendar, before touching the factor."""
     start = pd.Timestamp(factor.start_date).date().isoformat()
     end = pd.Timestamp(factor.end_date).date().isoformat()
+    if start > end:
+        raise ValueError("start_date must not follow end_date")
     span = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
     full = _GateWindow("full", start, end)
     sessions = None

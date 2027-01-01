@@ -457,7 +457,7 @@ def apply_target_cs_preprocessing(
     Args:
         y: Target Series with MultiIndex (date, stock_code)
         cs_demean: Whether to demean cross-sectionally
-        cs_rank: Whether to rank cross-sectionally (then demean)
+        cs_rank: Whether to rank cross-sectionally before optional demeaning
         cs_standardize: Whether to standardize cross-sectionally
         eps: Small value to avoid division by zero
         logger: Optional logger
@@ -492,7 +492,7 @@ def apply_target_cs_preprocessing(
             fields_group="label"
         )
         
-        y_processed = processor(y_df)['LABEL0']
+        y_processed = processor(y_df)['LABEL0'].rename(y.name)
         
         # Restore index names
         y_processed.index = y_processed.index.rename(original_names)
@@ -526,20 +526,20 @@ def _apply_target_cs_preprocessing_fallback(
     logger: Optional[logging.Logger],
 ) -> pd.Series:
     """Fallback implementation without Qlib dependency."""
-    result = y.copy()
-    
-    if cs_rank:
-        y_rank = y.groupby(level="date").rank(pct=True)
-        result = y_rank - y_rank.groupby(level="date").transform("mean")
-        if logger:
-            logger.info("[目标处理] 已执行Rank变换并按日去均值")
-    else:
-        if cs_demean:
-            result = y - y.groupby(level="date").transform("mean")
-        if cs_standardize:
-            cs_std = result.groupby(level="date").transform("std")
-            result = result / (cs_std.replace(0, np.nan).fillna(eps))
-    
+    level = "date" if "date" in y.index.names else "datetime"
+    return _transform_target_cs(y, level, cs_rank, cs_demean, cs_standardize, eps)
+
+
+def _transform_target_cs(values, level, rank, demean, standardize, eps):
+    """Apply independent cross-sectional switches in training order."""
+    result = values
+    if rank:
+        result = result.groupby(level=level, sort=False).rank(pct=True)
+    if demean:
+        result = result - result.groupby(level=level, sort=False).transform("mean")
+    if standardize:
+        std = result.groupby(level=level, sort=False).transform("std")
+        result = result / std.replace(0, np.nan).fillna(eps)
     return result
 
 

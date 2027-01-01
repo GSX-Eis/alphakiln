@@ -179,7 +179,7 @@ def _parse_filter_timestamp(value: str, *, is_end: bool = False) -> pd.Timestamp
     if _DATE_ONLY_RE.match(text):
         day = pd.Timestamp(text, tz="UTC")
         if is_end:
-            return day + pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)
+            return day + pd.Timedelta(days=1)
         return day
     ts = pd.Timestamp(text)
     if ts.tzinfo is None:
@@ -270,11 +270,9 @@ def _canonical_compare_token(value: Any, *, kind: str) -> Any:
     if _is_missing(value):
         return ("MISSING",)
     if kind == "float":
-        num = float(value)
-        if math.isnan(num):
+        num = _coerce_optional_float(value, "float token")
+        if num is None:
             return ("MISSING",)
-        if num == 0.0:
-            num = 0.0
         return ("FLOAT", struct.pack("!d", num))
     if kind == "int":
         return ("INT", int(value))

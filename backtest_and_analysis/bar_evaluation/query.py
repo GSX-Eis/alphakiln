@@ -14,6 +14,7 @@ import duckdb
 from utils.time_axis import Frequency
 
 from .normalization import (
+    _DATE_ONLY_RE,
     _factor_id_from_config,
     _factor_id_from_ledger,
     _format_utc_iso,
@@ -183,14 +184,18 @@ def _query_run_page(
         params.append(calendar_id)
     start_ts = _parse_filter_timestamp(start_utc, is_end=False) if start_utc is not None else None
     end_ts = _parse_filter_timestamp(end_utc, is_end=True) if end_utc is not None else None
-    if start_ts is not None and end_ts is not None and start_ts > end_ts:
+    exclusive_end = end_utc is not None and _DATE_ONLY_RE.fullmatch(end_utc.strip()) is not None
+    if start_ts is not None and end_ts is not None and (
+        start_ts > end_ts or (exclusive_end and start_ts == end_ts)
+    ):
         raise BarEvaluationPreconditionError("start_utc must not follow end_utc")
     if start_ts is not None:
         clauses.append("ingested_at_utc >= ?")
-        params.append(start_ts.to_pydatetime())
+        # DuckDB TIMESTAMPTZ stores microseconds. Never round a lower bound down.
+        params.append(start_ts.ceil("us").to_pydatetime())
     if end_ts is not None:
-        clauses.append("ingested_at_utc <= ?")
-        params.append(end_ts.to_pydatetime())
+        clauses.append("ingested_at_utc < ?" if exclusive_end else "ingested_at_utc <= ?")
+        params.append(end_ts.floor("us").to_pydatetime())
 
     if validate_only:
         yield [], None
