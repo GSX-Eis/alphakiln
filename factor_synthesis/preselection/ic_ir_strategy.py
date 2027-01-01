@@ -12,6 +12,8 @@ import pandas as pd
 import numpy as np
 import logging
 
+from utils.config.schemas.synthesis import PRESELECTION_STRATEGY_EXTRA_KEYS
+
 from .base import PreSelectionStrategy, get_global_cache
 from .registry import register_strategy
 
@@ -48,6 +50,7 @@ class ICIRPreSelectionStrategy(PreSelectionStrategy):
     """
     
     name = "ic_ir"
+    extra_keys = PRESELECTION_STRATEGY_EXTRA_KEYS["ic_ir"]
     
     def select(self, X: pd.DataFrame, y: pd.Series) -> List[str]:
         """

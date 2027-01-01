@@ -14,7 +14,9 @@ import logging
 from scipy.stats import spearmanr
 from joblib import Parallel, delayed
 
-from .base import PreSelectionStrategy, get_global_cache
+from utils.config.schemas.synthesis import PRESELECTION_STRATEGY_EXTRA_KEYS
+
+from .base import PreSelectionStrategy, get_global_cache, resolve_parallel_config
 from .registry import register_strategy
 
 
@@ -126,10 +128,7 @@ class DCorCVPreSelectionStrategy(PreSelectionStrategy):
     """
     
     name = "dcor_cv"
-    extra_keys = {
-        "parallel", "threshold_search_space", "cv_folds", "cv_metric", "cv_val_ratio",
-        "cv_initial_train_ratio", "cv_holdout_ratio", "min_abs_metric",
-    }
+    extra_keys = PRESELECTION_STRATEGY_EXTRA_KEYS["dcor_cv"]
     
     # 默认阈值搜索空间
     DEFAULT_THRESHOLD_SPACE = [0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.10]
@@ -510,9 +509,7 @@ class DCorCVPreSelectionStrategy(PreSelectionStrategy):
             return pd.DataFrame()
         
         # 获取并行配置
-        parallel_cfg = self.config.get('parallel', {})
-        parallel_enabled = parallel_cfg.get('enabled', True)
-        n_jobs = parallel_cfg.get('n_jobs', -1)
+        parallel_enabled, n_jobs = resolve_parallel_config(self.config.get('parallel'))
         
         # 预提取数据为 numpy 数组，避免在并行中传递 DataFrame
         y_values = y_aligned.values

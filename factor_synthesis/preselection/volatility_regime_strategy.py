@@ -18,6 +18,8 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from utils.config.schemas.synthesis import PRESELECTION_STRATEGY_EXTRA_KEYS
+
 from ._corr_guard import filter_informative_columns, sanitize_abs_correlation
 from .base import PreSelectionStrategy
 from .registry import register_strategy
@@ -28,7 +30,7 @@ class VolatilityBucketConsensusPreSelectionStrategy(PreSelectionStrategy):
     """Select factors that remain useful across volatility buckets."""
 
     name = "volatility_bucket_consensus"
-    extra_keys = {"volatility_proxy", "regime_quantiles", "min_bucket_samples", "min_bucket_dates"}
+    extra_keys = PRESELECTION_STRATEGY_EXTRA_KEYS["volatility_bucket_consensus"]
 
     def __init__(self, config: Dict[str, Any], logger: Optional[logging.Logger] = None):
         super().__init__(config, logger)

@@ -13,7 +13,9 @@ import numpy as np
 import logging
 from joblib import Parallel, delayed
 
-from .base import PreSelectionStrategy, get_global_cache
+from utils.config.schemas.synthesis import PRESELECTION_STRATEGY_EXTRA_KEYS
+
+from .base import PreSelectionStrategy, get_global_cache, resolve_parallel_config
 from .registry import register_strategy
 from .dcor_cv_strategy import _compute_single_dcor, _require_dcor
 
@@ -48,7 +50,7 @@ class DCorPreSelectionStrategy(PreSelectionStrategy):
     """
     
     name = "dcor"
-    extra_keys = {"parallel"}
+    extra_keys = PRESELECTION_STRATEGY_EXTRA_KEYS["dcor"]
     
     def select(self, X: pd.DataFrame, y: pd.Series) -> List[str]:
         """
@@ -148,9 +150,7 @@ class DCorPreSelectionStrategy(PreSelectionStrategy):
             return pd.DataFrame()
         
         # 获取并行配置
-        parallel_cfg = self.config.get('parallel', {})
-        parallel_enabled = parallel_cfg.get('enabled', True)
-        n_jobs = parallel_cfg.get('n_jobs', -1)
+        parallel_enabled, n_jobs = resolve_parallel_config(self.config.get('parallel'))
         
         # 预提取数据为 numpy 数组
         y_values = y_aligned.values

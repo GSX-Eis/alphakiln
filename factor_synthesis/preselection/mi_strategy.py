@@ -12,6 +12,8 @@ import pandas as pd
 import numpy as np
 from sklearn.feature_selection import mutual_info_regression
 
+from utils.config.schemas.synthesis import PRESELECTION_STRATEGY_EXTRA_KEYS
+
 from .base import PreSelectionStrategy, get_global_cache
 from .registry import register_strategy
 
@@ -43,6 +45,7 @@ class MIPreSelectionStrategy(PreSelectionStrategy):
     """
     
     name = "mi"
+    extra_keys = PRESELECTION_STRATEGY_EXTRA_KEYS["mi"]
     
     def select(self, X: pd.DataFrame, y: pd.Series) -> List[str]:
         """
