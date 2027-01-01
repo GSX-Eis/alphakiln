@@ -133,3 +133,180 @@ def test_yaml_and_runtime_strategy_metrics(name, metrics, invalid):
         _PreSelectionConfig(**options, metrics=inherited)
     with pytest.raises(ValueError, match=invalid):
         get_preselection_strategy(name, {**options, "metrics": inherited})
+
+
+def test_preselection_yaml_schema_matches_runtime_strategies():
+    """NERE-3976 (CB5 / I5): YAML _PreSelectionConfig fails closed on unknown strategy and accepts all strategy-specific keys."""
+    from factor_synthesis.preselection import get_preselection_strategy, get_strategy_class
+    from utils.config.schemas.synthesis import (
+        PRESELECTION_METRICS,
+        PRESELECTION_STRATEGY_EXTRA_KEYS,
+        _PreSelectionConfig,
+        validate_preselection_metrics,
+    )
+
+    with pytest.raises(ValueError, match="strategy"):
+        _PreSelectionConfig.model_validate(
+            {"enabled": True, "strategy": "nonexistent_typo", "metrics": {"min_abs_ic": 0.03}}
+        )
+    with pytest.raises(ValueError, match="strategy"):
+        validate_preselection_metrics("nonexistent_typo", {"min_abs_ic": 0.03})
+
+    cfg = _PreSelectionConfig.model_validate({
+        "enabled": True,
+        "strategy": "dcor_cv",
+        "cv_folds": 3,
+        "min_abs_metric": 0.05,
+        "metrics": {"max_correlation": 0.5},
+        "fallback_top_n": 3,
+    })
+    assert cfg.strategy == "dcor_cv"
+    dcor_cv_dumped = cfg.model_dump()
+    assert "volatility_proxy" not in dcor_cv_dumped
+    assert "threshold_search_space" not in dcor_cv_dumped
+    assert get_preselection_strategy(cfg.strategy, dcor_cv_dumped).name == "dcor_cv"
+
+    dcor_cv_full = _PreSelectionConfig.model_validate({
+        "enabled": True,
+        "strategy": "dcor_cv",
+        "threshold_search_space": [0.02, 0.04, 0.06],
+        "cv_folds": 3,
+        "cv_metric": "mean_dcor",
+        "cv_val_ratio": 0.15,
+        "cv_initial_train_ratio": 0.5,
+        "cv_holdout_ratio": 0.1,
+        "min_abs_metric": 0.05,
+        "parallel": {"enabled": False, "n_jobs": 1},
+        "metrics": {"max_correlation": 0.5},
+        "fallback_top_n": 3,
+    })
+    assert get_preselection_strategy(dcor_cv_full.strategy, dcor_cv_full.model_dump()).name == "dcor_cv"
+
+    cfg2 = _PreSelectionConfig.model_validate({
+        "enabled": True,
+        "strategy": "dcor",
+        "parallel": True,
+        "metrics": {"min_abs_dcor": 0.05},
+    })
+    assert cfg2.strategy == "dcor"
+    dcor_inst = get_preselection_strategy(cfg2.strategy, cfg2.model_dump())
+    assert dcor_inst.name == "dcor"
+
+    cfg2_dict = _PreSelectionConfig.model_validate({
+        "enabled": True,
+        "strategy": "dcor",
+        "parallel": {"enabled": False, "n_jobs": 1},
+        "metrics": {"min_abs_dcor": 0.05},
+    })
+    assert get_preselection_strategy(cfg2_dict.strategy, cfg2_dict.model_dump()).name == "dcor"
+
+    vol_cfg = _PreSelectionConfig.model_validate({
+        "enabled": True,
+        "strategy": "volatility_bucket_consensus",
+        "volatility_proxy": "absolute_label",
+        "regime_quantiles": [0.33, 0.66],
+        "min_bucket_samples": 30,
+        "min_bucket_dates": 3,
+        "metrics": {
+            "min_abs_ic": 0.05,
+            "min_regimes": 2,
+            "consensus_sign": "same",
+            "max_correlation": None,
+        },
+        "fallback_top_n": 2,
+    })
+    vol_inst = get_preselection_strategy(vol_cfg.strategy, vol_cfg.model_dump())
+    assert vol_inst.name == "volatility_bucket_consensus"
+    assert vol_inst.params["volatility_proxy"] == "absolute_label"
+    assert vol_inst.params["regime_quantiles"] == [0.33, 0.66]
+
+    assert set(PRESELECTION_STRATEGY_EXTRA_KEYS) == set(PRESELECTION_METRICS)
+    for strategy_name in PRESELECTION_METRICS:
+        assert get_strategy_class(strategy_name).extra_keys == PRESELECTION_STRATEGY_EXTRA_KEYS[strategy_name]
+
+
+@pytest.mark.parametrize(
+    ("strategy", "extra"),
+    [
+        ("ic_ir", {"cv_folds": 3}),
+        ("ic_ir", {"parallel": True}),
+        ("mi", {"volatility_proxy": "label_dispersion"}),
+        ("dcor", {"cv_folds": 3}),
+        ("dcor_cv", {"volatility_proxy": "label_dispersion"}),
+        ("volatility_bucket_consensus", {"parallel": True}),
+    ],
+)
+def test_preselection_schema_rejects_cross_strategy_keys(strategy, extra):
+    """NERE-3976 (CB5): cross-strategy extra keys and top-level max_correlation are rejected by both YAML and runtime."""
+    from factor_synthesis.preselection import get_preselection_strategy
+    from utils.config.schemas.synthesis import _PreSelectionConfig
+
+    payload = {"enabled": True, "strategy": strategy, **extra}
+    with pytest.raises(ValueError, match="Unknown"):
+        _PreSelectionConfig.model_validate(payload)
+    with pytest.raises(ValueError, match="Unknown"):
+        get_preselection_strategy(strategy, payload)
+
+    top_level_corr = {"enabled": True, "strategy": strategy, "max_correlation": 0.5}
+    with pytest.raises(ValueError, match="max_correlation"):
+        _PreSelectionConfig.model_validate(top_level_corr)
+    with pytest.raises(ValueError, match="max_correlation"):
+        get_preselection_strategy(strategy, top_level_corr)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"enabled": True, "strategy": "dcor_cv", "cv_folds": None},
+        {"enabled": True, "strategy": "dcor", "parallel": {"enabled": True, "n_jobs": 0}},
+        {"enabled": True, "strategy": "dcor_cv", "cv_metric": "invalid_metric"},
+        {"enabled": True, "strategy": "dcor_cv", "threshold_search_space": []},
+        {"enabled": True, "strategy": "volatility_bucket_consensus", "volatility_proxy": "invalid_proxy"},
+        {"enabled": True, "strategy": "volatility_bucket_consensus", "regime_quantiles": [0.0, 0.5]},
+    ],
+    ids=[
+        "null_extra_key",
+        "zero_n_jobs",
+        "bad_cv_metric",
+        "empty_threshold_space",
+        "bad_volatility_proxy",
+        "out_of_range_quantile",
+    ],
+)
+def test_preselection_schema_rejects_invalid_extra_values(payload):
+    """NERE-3976 (CB5): invalid values for strategy-specific keys fail closed."""
+    from utils.config.schemas.synthesis import _PreSelectionConfig
+
+    with pytest.raises(ValueError):
+        _PreSelectionConfig.model_validate(payload)
+
+
+def test_dcor_boolean_parallel_runtime_contract(monkeypatch):
+    """NERE-3976 (CB5 / I5): bool parallel=False validated by YAML executes cleanly in dcor and dcor_cv."""
+    from factor_synthesis.preselection import get_preselection_strategy
+    from factor_synthesis.preselection import dcor_cv_strategy, dcor_strategy
+    from utils.config.schemas.synthesis import _PreSelectionConfig
+
+    class _FakeDCor:
+        @staticmethod
+        def distance_correlation(a, b, method="AVL"):
+            return float(abs(np.corrcoef(a, b)[0, 1]))
+
+    monkeypatch.setattr(dcor_cv_strategy, "_require_dcor", lambda: _FakeDCor)
+    monkeypatch.setattr(dcor_strategy, "_require_dcor", lambda: _FakeDCor)
+
+    idx = pd.MultiIndex.from_product(
+        [pd.date_range("2024-01-01", periods=20), [f"S{i}" for i in range(6)]],
+        names=["date", "stock_code"],
+    )
+    rng = np.random.default_rng(7)
+    y = pd.Series(rng.normal(size=len(idx)), index=idx)
+    X = pd.DataFrame({"sig": y + rng.normal(0, 0.1, len(idx)), "noise": rng.normal(size=len(idx))}, index=idx)
+
+    for strategy_name, extra in (
+        ("dcor", {"parallel": False, "metrics": {"min_abs_dcor": 0.2}}),
+        ("dcor_cv", {"parallel": False, "cv_folds": 2, "min_abs_metric": 0.2, "metrics": {"max_correlation": 0.9}}),
+    ):
+        cfg = _PreSelectionConfig.model_validate({"enabled": True, "strategy": strategy_name, **extra})
+        selected = get_preselection_strategy(cfg.strategy, cfg.model_dump()).select(X, y)
+        assert "sig" in selected

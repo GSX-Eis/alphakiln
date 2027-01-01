@@ -10,13 +10,36 @@ Performance Optimizations (2026-02-04):
 
 from factor_synthesis.qlib_adapter.panel_purged_kfold import LabelIsolationError
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from typing import List, Dict, Any, Optional, Tuple
 import hashlib
 import pandas as pd
 import numpy as np
 import logging
 
-from utils.config.schemas.synthesis import PRESELECTION_METRICS, validate_preselection_metrics
+from utils.config.schemas.synthesis import (
+    PRESELECTION_COMMON_KEYS,
+    PRESELECTION_METRICS,
+    PRESELECTION_STRATEGY_EXTRA_KEYS,
+    validate_preselection_metrics,
+)
+
+
+def resolve_parallel_config(raw: Any) -> Tuple[bool, int]:
+    """Normalize preselection ``parallel`` setting (bool, mapping, or omitted)."""
+    if raw is None:
+        return True, -1
+    if isinstance(raw, bool):
+        return raw, -1
+    if isinstance(raw, Mapping):
+        enabled = raw.get("enabled", True)
+        n_jobs = raw.get("n_jobs", -1)
+        if not isinstance(enabled, bool):
+            raise ValueError("parallel.enabled must be a boolean")
+        if isinstance(n_jobs, bool) or not isinstance(n_jobs, int) or n_jobs == 0:
+            raise ValueError("parallel.n_jobs must be a nonzero integer")
+        return enabled, n_jobs
+    raise ValueError(f"parallel must be a boolean or mapping, got {type(raw).__name__}")
 
 
 # =============================================================================
@@ -250,10 +273,13 @@ class PreSelectionStrategy(ABC):
         if self.name in PRESELECTION_METRICS:
             if "max_correlation" in config:
                 raise ValueError("Place max_correlation under metrics")
-            unknown = config.keys() - {"strategy", "enabled", "metrics", "fallback_top_n"} - self.extra_keys
+            allowed_extra = self.extra_keys or PRESELECTION_STRATEGY_EXTRA_KEYS[self.name]
+            unknown = config.keys() - PRESELECTION_COMMON_KEYS - allowed_extra
             if unknown:
                 raise ValueError(f"Unknown {self.name} configuration keys: {sorted(unknown)}")
             validate_preselection_metrics(self.name, config.get("metrics", {}))
+            if "parallel" in config and "parallel" in allowed_extra:
+                resolve_parallel_config(config["parallel"])
         self.config = config
         self.logger = logger or logging.getLogger(self.__class__.__name__)
         self._performance_report: Optional[pd.DataFrame] = None

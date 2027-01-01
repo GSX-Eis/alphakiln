@@ -211,6 +211,255 @@ def _make_six_rising_panel(n_days: int = 24) -> tuple[pd.DatetimeIndex, pd.DataF
 
 
 @pytest.mark.parametrize(
+    ("extra_top_k", "top_level_extra", "expected_plugin"),
+    [
+        ({"allow_short": True, "score_decay": {"enabled": True, "half_life_days": 5.0}}, {}, None),
+        (
+            {
+                "allow_short": True,
+                "strict_max_actual_holdings": True,
+                "selection_quality": {"enabled": True, "min_score": 0.1},
+                "strategy_plugin": {"plugin_id": "rank_top_k_equal_weight_v1"},
+                "weighting": {"scheme": "signal", "max_weight": 0.25},
+                "banding": {"enabled": True, "buy_rank_pct": 0.2, "sell_rank_pct": 0.4},
+                "tranches": {"enabled": True, "n_tranches": 3},
+                "partial_rebalance": {"enabled": True, "trade_rate": 0.3, "min_weight": 0.0},
+                "liquidity_cap": {"enabled": True, "max_participation": 0.05},
+                "risk_overlay": {
+                    "drawdown_control": {
+                        "enabled": True,
+                        "derisk_dd": -0.01,
+                        "derisk_exposure": 0.2,
+                    }
+                },
+            },
+            {"liquidity_cap": {"enabled": True, "max_participation": 0.05}},
+            None,
+        ),
+        (
+            {
+                "strategy_plugin": {
+                    "rebalance_dates_source": {"path": "schedule.json", "sha256": "abc", "field": "dates"},
+                }
+            },
+            {},
+            {"rebalance_dates_source": {"path": "schedule.json", "sha256": "abc", "field": "dates"}},
+        ),
+        (
+            {
+                "strategy_plugin": {
+                    "plugin_id": "rank_top_k_equal_weight_v1",
+                    "rebalance_dates_source": {"path": "schedule.json", "sha256": "abc", "field": "dates"},
+                }
+            },
+            {},
+            {"rebalance_dates_source": {"path": "schedule.json", "sha256": "abc", "field": "dates"}},
+        ),
+    ],
+    ids=[
+        "short_only_config",
+        "short_plugin_strict_and_overlays",
+        "plugin_schedule_only",
+        "plugin_schedule_with_plugin_id",
+    ],
+)
+def test_run_one_equal_weight_strips_short_plugin_and_overlays_contract(
+    monkeypatch, extra_top_k, top_level_extra, expected_plugin
+):
+    """NERE-3976 (CB6 / I5): fast (<1s) _run_one contract verifying EW strips short/plugin/overlays without mutating input."""
+    captured: list[dict] = []
+    days = pd.bdate_range("2024-01-02", periods=4)
+    panel = pd.DataFrame(100.0, index=days, columns=["A", "B"])
+
+    class _RecordingRunner:
+        def __init__(self, runner_config, **kwargs):
+            captured.append(runner_config)
+
+        def run_backtest(self, **kwargs):
+            return {"portfolio": _Portfolio([0.0, 0.01])}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(benchmark_suite, "VectorBTBacktestRunner", _RecordingRunner)
+    cfg = {
+        "top_k_strategy": {"top_k": 2, "cost_rate": 0.003, **extra_top_k},
+        **top_level_extra,
+    }
+    snapshot = {k: (dict(v) if isinstance(v, dict) else v) for k, v in cfg.items()}
+
+    benchmark_suite._run_one(
+        cfg,
+        benchmark_suite.equal_score_panel(panel),
+        panel,
+        panel,
+        None,
+        {},
+        all_equal_weight=True,
+    )
+    assert len(captured) == 1
+    ew_cfg = captured[0]
+    ew_top = ew_cfg["top_k_strategy"]
+    assert ew_top["all_equal_weight"] is True
+    assert ew_top["allow_short"] is False
+    assert ew_top["selection_quality"] == {"enabled": False}
+    assert "score_decay" not in ew_top
+    for stripped_key in benchmark_suite._EW_BENCHMARK_STRIPPED_TOP_KEYS:
+        assert stripped_key not in ew_top
+    assert "liquidity_cap" not in ew_cfg
+    if expected_plugin is None:
+        assert "strategy_plugin" not in ew_top
+    else:
+        assert ew_top["strategy_plugin"] == expected_plugin
+    # Caller config must stay untouched.
+    assert cfg == snapshot
+
+    # Non-EW mode must retain caller strategy/short/overlay config (except score_decay).
+    captured.clear()
+    benchmark_suite._run_one(
+        cfg,
+        benchmark_suite.equal_score_panel(panel),
+        panel,
+        panel,
+        None,
+        {},
+        all_equal_weight=False,
+    )
+    non_ew_cfg = captured[0]
+    non_ew_top = non_ew_cfg["top_k_strategy"]
+    assert non_ew_top["all_equal_weight"] is False
+    if "allow_short" in extra_top_k:
+        assert non_ew_top["allow_short"] is extra_top_k["allow_short"]
+    if "liquidity_cap" in top_level_extra:
+        assert non_ew_cfg["liquidity_cap"] == top_level_extra["liquidity_cap"]
+    if "strategy_plugin" in extra_top_k:
+        assert non_ew_top["strategy_plugin"] == extra_top_k["strategy_plugin"]
+
+
+def test_portfolio_policy_and_turnover_metrics_all_equal_weight_contract(monkeypatch):
+    """NERE-3976 (CB6 / I5/I6): fast (<1s) SharedPortfolioPolicy EW routing and top_k violation exemption contract."""
+    from factor_synthesis.vectorbt_adapter.backtest_runner import VectorBTBacktestRunner
+    from factor_synthesis.vectorbt_adapter.equity_runner.artifacts import compute_turnover_metrics
+    from factor_synthesis.vectorbt_adapter.portfolio_policy import SharedPortfolioPolicy
+    from utils.trading_calendar import TradingCalendar
+
+    days, prices = _make_six_rising_panel(6)
+    monkeypatch.setattr(
+        "utils.trading_calendar.load_trading_calendar",
+        lambda *a, **k: TradingCalendar(days, days[0], days[-1]),
+    )
+    scores = benchmark_suite.equal_score_panel(prices)
+    runner = VectorBTBacktestRunner(
+        {
+            "top_k_strategy": {
+                "top_k": 2,
+                "allow_short": True,
+                "all_equal_weight": True,
+                "strict_max_actual_holdings": True,
+                "strategy_plugin": {"plugin_id": "rank_top_k_equal_weight_v1"},
+                "weighting": {"scheme": "signal", "max_weight": 0.25},
+                "score_source": "input_factor",
+                "cost_rate": 0.0,
+                "slippage": 0.0,
+                "enable_tday_filter": False,
+            }
+        }
+    )
+    try:
+        assert runner.allow_short is False
+        assert runner.overlay_active is True
+        assert runner._strategy_plugin is not None
+
+        # Even if allow_short is mutated after init, SharedPortfolioPolicy keeps EW pure long-only full-pool.
+        runner.allow_short = True
+        policy = SharedPortfolioPolicy(runner)
+        ctx = policy.prepare(
+            factor_df=scores,
+            price_df=prices,
+            dynamic_pools={},
+            rebalance_dates=[days[1]],
+            open_df=prices,
+        )
+
+        class _StubAccount:
+            def held_instruments(self):
+                return set()
+
+            def held_notional(self, instrument):
+                return 0.0
+
+            def held_budget_value(self, instrument):
+                return 0.0
+
+            def target_margin_rate(self, instrument):
+                return 1.0
+
+            def nav(self):
+                return float(runner.init_cash)
+
+            def prev_weight_map(self):
+                return {}
+
+            def execution_price(self, instrument):
+                return 100.0
+
+            def mark_price(self, instrument):
+                return 100.0
+
+            def filter_tradeable(self, date_str, instruments, *, side, require_non_st):
+                return list(instruments)
+
+            def deployed_capital_for_liquidity(self, exposure):
+                return float(runner.init_cash) * exposure
+
+            def base_capital(self, exposure):
+                return float(runner.init_cash) * exposure
+
+            def branch3_buy_target_value(self, *, executed_sells, remaining_held, effective_top_k, buy_count, exposure):
+                return float(runner.init_cash) * exposure / max(1, buy_count)
+
+        decision = policy.evaluate_bar(ctx=ctx, date=days[1], account=_StubAccount())
+        assert decision.kind == "branch_topk"
+        assert decision.strict_buys_skipped == 0
+        assert set(decision.target_values) == set(prices.columns)
+        expected_per_stock = runner.init_cash / len(prices.columns)
+        for stock, val in decision.target_values.items():
+            assert val == pytest.approx(expected_per_stock, rel=1e-12), stock
+
+        class _SixHoldingPortfolio:
+            def __init__(self, frame):
+                self._assets = frame
+
+            def asset_value(self, group_by=False):
+                return self._assets
+
+            def value(self):
+                return self._assets.sum(axis=1)
+
+        held_frame = pd.DataFrame(expected_per_stock, index=days[1:], columns=prices.columns)
+        stub_pf = _SixHoldingPortfolio(held_frame)
+        empty_orders = pd.DataFrame(columns=["Size", "Price", "Column", "Timestamp"])
+
+        ew_metrics = compute_turnover_metrics(runner, stub_pf, None, orders_frame=empty_orders)
+        assert ew_metrics["max_holding_count"] == 6
+        assert ew_metrics["holding_count_violation_days"] == 0
+        assert ew_metrics["holding_count_violation_dates"] == []
+        assert ew_metrics["max_excess_holding_notional"] == 0.0
+
+        runner.all_equal_weight = False
+        runner.allow_short = False
+        non_ew_metrics = compute_turnover_metrics(runner, stub_pf, None, orders_frame=empty_orders)
+        assert non_ew_metrics["max_holding_count"] == 6
+        assert non_ew_metrics["holding_count_violation_days"] == len(days) - 1
+        assert non_ew_metrics["max_excess_holding_notional"] == pytest.approx(
+            expected_per_stock * 4.0, rel=1e-12
+        )
+    finally:
+        runner.close()
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
     "extra_top_k",
     [
         {"allow_short": True},
@@ -300,6 +549,7 @@ def test_all_equal_weight_benchmark_isolates_short_plugin_and_overlays(
     pd.testing.assert_series_equal(got_ret, ref_ret, check_exact=False, atol=1e-12)
 
 
+@pytest.mark.slow
 def test_direct_runner_all_equal_weight_beats_allow_short_and_exempts_violations(
     monkeypatch,
 ):
@@ -356,6 +606,7 @@ def test_direct_runner_all_equal_weight_beats_allow_short_and_exempts_violations
     assert non_ew_metrics["max_excess_holding_notional"] > 0.0
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "plugin_extra",
     [{}, {"plugin_id": "rank_top_k_equal_weight_v1"}],

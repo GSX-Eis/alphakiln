@@ -7,7 +7,7 @@ from numbers import Integral, Real
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import ConfigDict, Field, field_validator, model_validator
+from pydantic import ConfigDict, Field, field_validator, model_serializer, model_validator
 
 from utils.causal_gate_window import GateWindowYears
 from utils.config.loader import resolve_yaml_dict
@@ -161,7 +161,34 @@ class FactorGroupConfig(_StrictSynthesisModel):
     description: str | None = None
     factors: list[str] = Field(min_length=1)
 
-PRESELECTION_METRICS = {
+PreSelectionStrategyName = Literal[
+    "ic_ir",
+    "dcor",
+    "dcor_cv",
+    "mi",
+    "volatility_bucket_consensus",
+]
+PreSelectionCVMetric = Literal[
+    "mean_ic",
+    "ir",
+    "composite_ic",
+    "mean_dcor",
+    "composite_dcor",
+]
+PreSelectionVolatilityProxy = Literal[
+    "label_dispersion",
+    "absolute_label",
+    "squared_label",
+]
+
+PRESELECTION_COMMON_KEYS: frozenset[str] = frozenset({
+    "enabled",
+    "strategy",
+    "fallback_top_n",
+    "metrics",
+})
+
+PRESELECTION_METRICS: dict[str, set[str]] = {
     "ic_ir": {"min_abs_ic", "min_abs_ir", "min_abs_t_stat", "max_correlation"},
     "dcor": {"min_abs_dcor", "max_correlation"},
     "dcor_cv": {"max_correlation"},
@@ -169,12 +196,43 @@ PRESELECTION_METRICS = {
     "volatility_bucket_consensus": {"min_abs_ic", "min_regimes", "consensus_sign", "max_correlation"},
 }
 
+PRESELECTION_STRATEGY_EXTRA_KEYS: dict[str, frozenset[str]] = {
+    "ic_ir": frozenset(),
+    "dcor": frozenset({"parallel"}),
+    "dcor_cv": frozenset({
+        "parallel",
+        "threshold_search_space",
+        "cv_folds",
+        "cv_metric",
+        "cv_val_ratio",
+        "cv_initial_train_ratio",
+        "cv_holdout_ratio",
+        "min_abs_metric",
+    }),
+    "mi": frozenset(),
+    "volatility_bucket_consensus": frozenset({
+        "volatility_proxy",
+        "regime_quantiles",
+        "min_bucket_samples",
+        "min_bucket_dates",
+    }),
+}
+
+_PRESELECTION_ALL_EXTRA_KEYS: frozenset[str] = frozenset().union(
+    *PRESELECTION_STRATEGY_EXTRA_KEYS.values()
+)
+
 
 def validate_preselection_metrics(strategy: str, metrics: dict[str, Any]) -> None:
     """Validate merged preset metrics and direct strategy inputs against the same keys."""
+    if not isinstance(strategy, str) or strategy not in PRESELECTION_METRICS:
+        raise ValueError(
+            f"Unknown pre_selection strategy: {strategy!r}; "
+            f"expected one of {sorted(PRESELECTION_METRICS)}"
+        )
     if not isinstance(metrics, dict):
         raise ValueError("metrics must be a mapping")
-    allowed = PRESELECTION_METRICS.get(strategy, PRESELECTION_METRICS["ic_ir"])
+    allowed = PRESELECTION_METRICS[strategy]
     unknown = metrics.keys() - allowed
     if unknown:
         raise ValueError(f"Unknown {strategy} metrics: {sorted(unknown)}")
@@ -189,16 +247,82 @@ def validate_preselection_metrics(strategy: str, metrics: dict[str, Any]) -> Non
             raise ValueError(f"metrics.{key} must be a finite number")
 
 
+class _PreSelectionParallelConfig(_StrictSynthesisModel):
+    enabled: bool = True
+    n_jobs: int = -1
+
+    @field_validator("n_jobs")
+    @classmethod
+    def _validate_n_jobs(cls, value: int) -> int:
+        if value == 0:
+            raise ValueError("parallel.n_jobs must be a nonzero integer")
+        return value
+
+
 class _PreSelectionConfig(_StrictSynthesisModel):
     enabled: bool = False
-    strategy: str = "ic_ir"
+    strategy: PreSelectionStrategyName = "ic_ir"
     fallback_top_n: int = Field(default=3, ge=0)
     metrics: dict[str, float | str | None] = Field(default_factory=dict)
+    # Strategy-specific top-level fields gated per strategy via PRESELECTION_STRATEGY_EXTRA_KEYS.
+    parallel: bool | _PreSelectionParallelConfig | None = None
+    threshold_search_space: list[float] | None = Field(default=None, min_length=1)
+    cv_folds: int | None = Field(default=None, gt=0)
+    cv_metric: PreSelectionCVMetric | None = None
+    cv_val_ratio: float | None = Field(default=None, gt=0, lt=1, allow_inf_nan=False)
+    cv_initial_train_ratio: float | None = Field(default=None, gt=0, lt=1, allow_inf_nan=False)
+    cv_holdout_ratio: float | None = Field(default=None, ge=0, lt=1, allow_inf_nan=False)
+    min_abs_metric: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    volatility_proxy: PreSelectionVolatilityProxy | None = None
+    regime_quantiles: list[float] | None = Field(default=None, min_length=1)
+    min_bucket_samples: int | None = Field(default=None, gt=0)
+    min_bucket_dates: int | None = Field(default=None, gt=0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_top_level_max_correlation(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "max_correlation" in data:
+            raise ValueError("Place max_correlation under metrics")
+        return data
+
+    @field_validator("threshold_search_space")
+    @classmethod
+    def _validate_threshold_search_space(cls, value: list[float] | None) -> list[float] | None:
+        if value is not None:
+            for item in value:
+                if not math.isfinite(item) or item < 0:
+                    raise ValueError("threshold_search_space entries must be finite and >= 0")
+        return value
+
+    @field_validator("regime_quantiles")
+    @classmethod
+    def _validate_regime_quantiles(cls, value: list[float] | None) -> list[float] | None:
+        if value is not None:
+            for item in value:
+                if not math.isfinite(item) or not (0.0 < item < 1.0):
+                    raise ValueError("regime_quantiles entries must be finite and strictly in (0, 1)")
+        return value
 
     @model_validator(mode="after")
     def _validate_metrics(self) -> _PreSelectionConfig:
         validate_preselection_metrics(self.strategy, self.metrics)
+        allowed_extra = PRESELECTION_STRATEGY_EXTRA_KEYS[self.strategy]
+        provided_extra = self.model_fields_set - PRESELECTION_COMMON_KEYS
+        disallowed = provided_extra - allowed_extra
+        if disallowed:
+            raise ValueError(f"Unknown {self.strategy} configuration keys: {sorted(disallowed)}")
+        null_extras = sorted(key for key in provided_extra if getattr(self, key) is None)
+        if null_extras:
+            raise ValueError(f"{self.strategy} configuration keys must not be null: {null_extras}")
         return self
+
+    @model_serializer(mode="wrap")
+    def _serialize_strategy_fields(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        for key in _PRESELECTION_ALL_EXTRA_KEYS:
+            if key not in self.model_fields_set:
+                data.pop(key, None)
+        return data
 
 
 _CV_METRICS = ("ic", "r2", "top_k", "topk_return", "sharpe", "topk_sharpe",
