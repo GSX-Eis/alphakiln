@@ -2545,7 +2545,8 @@ def test_nere3717_tail_boundary_cutoff_catches_last_step_lookahead(tmp_path: Pat
             False, "failed_rejected", "lookahead_truncation_mismatch",
         )
         assert (g_ok.ok, g_ok.status, g_ok.failure_reason) == (True, "passed", None)
-        assert len(g_ok.truncation_cutoffs) == 3
+        assert len(g_ok.truncation_cutoffs) == 4
+        assert dates[1].isoformat() in g_ok.truncation_cutoffs
         assert dates[-2].isoformat() in g_ok.truncation_cutoffs
         validate_causal_gate_evidence(g_leak.to_dict())
         validate_causal_gate_evidence(g_ok.to_dict())
@@ -2645,7 +2646,7 @@ def test_nere3717_tail_probe_coexists_with_high_priority_cutoffs_within_budget(t
     )
     assert len(sup_pinned) <= 3 and pinned_out in sup_pinned and output_active[-1] in sup_pinned
 
-    # End-to-end dynamic pool + month-end + NaN gap boundary + tail leak within default 3-slot budget.
+    # End-to-end dynamic pool + month-end + NaN gap boundary + random draw + tail leak.
     slot, _ = _build_dense_declarative_slot(tmp_path, days=("2026-01-30", "2026-02-02"), frequency="60min")
     bars_csv = tmp_path / "slot_data" / "bars.csv"
     bars_df = pd.read_csv(bars_csv)
@@ -2693,9 +2694,10 @@ def test_nere3717_tail_probe_coexists_with_high_priority_cutoffs_within_budget(t
     assert (g_leak.ok, g_leak.status, g_leak.failure_reason) == (
         False, "failed_rejected", "lookahead_truncation_mismatch",
     )
-    assert len(g_leak.truncation_cutoffs) <= 3
     assert (g_ok.ok, g_ok.status, g_ok.failure_reason) == (True, "passed", None)
-    assert len(g_ok.truncation_cutoffs) == 3
+    assert g_ok.truncation_cutoffs == g_leak.truncation_cutoffs
+    assert len(g_ok.truncation_cutoffs) == 4
+    assert {"2026-01-30T04:00:00+00:00", "2026-02-01T00:00:00+00:00"} <= set(g_ok.truncation_cutoffs)
     assert pd.Timestamp("2026-02-02T23:00:00+00:00").isoformat() in g_ok.truncation_cutoffs
 
     # Rebalance-only dynamic pool replay with 4 decision dates catches penultimate-cutoff tail leak.
@@ -2737,7 +2739,7 @@ def test_nere3717_tail_probe_coexists_with_high_priority_cutoffs_within_budget(t
 
 @pytest.mark.parametrize("seed", [42, 0])
 def test_nere3717_sparse_warmup_keeps_effective_tail_within_default_budget(seed: int) -> None:
-    """NERE-3717 R1/R2 P1-2: warmup with trailing NaN days keeps effective tail and actual evals within 3-slot budget."""
+    """NERE-3717 R1/R2 P1-2: warmup with trailing NaN days keeps effective tail and actual evals within 4 slots including the shock."""
     from unittest.mock import patch
 
     from backtest_and_analysis.evaluation import causal_gate as cg
@@ -2772,17 +2774,17 @@ def test_nere3717_sparse_warmup_keeps_effective_tail_within_default_budget(seed:
     with patch.object(cg, "_run_panel_truncation_checks", count_truncations):
         result = verify_factor_causality(factor, seed=seed, use_cache=False)
     assert result.ok
-    assert 0 < len(executed) <= 3, executed
+    assert len(executed) == 4, executed
     assert len(executed) == len(result.truncation_cutoffs)
     assert {ts.isoformat() for ts in executed} == set(result.truncation_cutoffs)
     assert dates[-3].isoformat() in result.truncation_cutoffs
     assert pd.Timestamp("2024-02-29").isoformat() in result.truncation_cutoffs
-    assert len(result.truncation_cutoffs) <= 3
+    assert len(result.truncation_cutoffs) == 4
 
 
 @pytest.mark.parametrize("seed", [42, 106])
 def test_nere3730_sparse_tail_without_warmup_panel(seed: int) -> None:
-    """NERE-3730 (I1): WARMUP_SESSIONS=0 sparse trailing-NaN panel catches active-tail leak within 3-slot budget."""
+    """NERE-3730 (I1): WARMUP_SESSIONS=0 sparse trailing-NaN panel catches active-tail leak within 4 slots including the shock."""
     from unittest.mock import patch
 
     from backtest_and_analysis.evaluation import causal_gate as cg
@@ -2824,7 +2826,7 @@ def test_nere3730_sparse_tail_without_warmup_panel(seed: int) -> None:
     assert (g_leak.ok, g_leak.status, g_leak.failure_reason) == (
         False, "failed_rejected", "lookahead_truncation_mismatch",
     )
-    assert 0 < len(g_leak.truncation_cutoffs) <= 3
+    assert len(g_leak.truncation_cutoffs) == 4
     assert dates[57].isoformat() in g_leak.truncation_cutoffs
 
     original = cg._run_panel_truncation_checks
@@ -2839,7 +2841,7 @@ def test_nere3730_sparse_tail_without_warmup_panel(seed: int) -> None:
     with patch.object(cg, "_run_panel_truncation_checks", _count_truncations):
         g_ok = verify_factor_causality(f_ok, use_cache=False, seed=seed)
     assert (g_ok.ok, g_ok.status, g_ok.failure_reason) == (True, "passed", None)
-    assert 0 < len(executed) <= 3, executed
+    assert len(executed) == 4, executed
     assert len(executed) == len(g_ok.truncation_cutoffs)
     assert {ts.isoformat() for ts in executed} == set(g_ok.truncation_cutoffs)
     assert dates[57].isoformat() in g_ok.truncation_cutoffs
@@ -2909,9 +2911,9 @@ def test_nere3730_sparse_tail_without_warmup_multistock_and_slot(tmp_path: Path,
         assert (g_leak.ok, g_leak.status, g_leak.failure_reason) == (
             False, "failed_rejected", "lookahead_truncation_mismatch",
         )
-        assert 0 < len(g_leak.truncation_cutoffs) <= 3
+        assert len(g_leak.truncation_cutoffs) == 4
         assert (g_ok.ok, g_ok.status, g_ok.failure_reason) == (True, "passed", None)
-        assert 0 < len(g_ok.truncation_cutoffs) <= 3
+        assert len(g_ok.truncation_cutoffs) == 4
         assert days[-3].isoformat() in g_ok.truncation_cutoffs
         return
 
@@ -3065,7 +3067,7 @@ def test_nere3730_keeps_month_end_with_nan_output() -> None:
     )
     result = verify_factor_causality(factor, use_cache=False, seed=42)
     assert (result.ok, result.failure_reason) == (False, "lookahead_truncation_mismatch")
-    assert len(result.truncation_cutoffs) <= 3
+    assert len(result.truncation_cutoffs) == 4
     assert {"2024-02-29T00:00:00", days[-3].isoformat()} <= set(result.truncation_cutoffs)
 
     causal_factor = SparseCausalPanel(
@@ -3084,9 +3086,9 @@ def test_nere3730_keeps_month_end_with_nan_output() -> None:
     with patch.object(cg, "_run_panel_truncation_checks", _count_truncations):
         ok_res = verify_factor_causality(causal_factor, use_cache=False, seed=42)
     assert (ok_res.ok, ok_res.status, ok_res.failure_reason) == (True, "passed", None)
-    assert len(executed) == len(ok_res.truncation_cutoffs) == 3
+    assert len(executed) == len(ok_res.truncation_cutoffs) == 4
     assert {ts.isoformat() for ts in executed} == set(ok_res.truncation_cutoffs)
-    assert {"2024-01-09T00:00:00", "2024-02-29T00:00:00", days[-3].isoformat()} == set(ok_res.truncation_cutoffs)
+    assert {days[1].isoformat(), "2024-01-09T00:00:00", "2024-02-29T00:00:00", days[-3].isoformat()} == set(ok_res.truncation_cutoffs)
 
     # Structural cutoff strictly before first active output has no comparable prefix and must not consume a slot.
     interior = list(days[:-1])
@@ -3116,3 +3118,111 @@ def test_nere3730_keeps_month_end_with_nan_output() -> None:
         pinned_cutoffs=(interior[5],),
     )
     assert len(sup_two) == 3 and {interior[5], days[-3]} <= set(sup_two) and (jan_end in sup_two or feb_end in sup_two)
+
+
+@pytest.mark.parametrize("attack", [None, "pool", "ex", "period", "shock", "overlap", "flat"])
+def test_sparse_event_prefixes(attack):
+    days = pd.bdate_range("2023-12-11", "2024-02-09")
+    a, b = "000001.XSHE", "000002.XSHE"
+    pos = dict(pool=9, ex=20, period=14, shock=28)
+    if attack == "overlap":
+        pos = dict.fromkeys(pos, 14)
+    if attack == "flat":
+        days = days[:12]
+        pos = {}
+    raw = pd.DataFrame([(d, s, 100., 1.) for d in days for s in (a, b)],
+                       columns=["date", "code", "close", "adj_factor"])
+    pools = {str(days[0].date()): [a]}
+    if pos:
+        pools[str(days[pos["pool"] + 1].date())] = [a, b]
+        raw.loc[raw.date >= days[pos["ex"]], "adj_factor"] = 2.
+        raw.loc[raw.date >= days[pos["shock"]], "close"] = 180.
+
+    class Daily(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def _get_raw_data_for_factor(self):
+            return raw.copy()
+
+        def calculate_factor(self, data):
+            x = data.pivot(index="date", columns="code", values="close").sort_index()
+            if attack in pos:
+                i = pos[attack]
+                if days[i] in x.index:
+                    if attack == "pool":
+                        x.loc[days[i], a] += int(b in self.get_stock_pool_for_date(str(days[i + 1].date())))
+                    elif days[i + 1] in x.index:
+                        x.loc[days[i], a] += x.loc[days[i + 1], a]
+            return x
+
+    factor = Daily(None, "events", str(days[0].date()), str(days[-1].date()),
+                   use_dynamic_pool=True, monthly_stock_pools=pools, dynamic_pool_mode="factor",
+                   data_bindings={}, pit_enabled=False)
+    result = verify_factor_causality(factor, seed=42, use_cache=False)
+    if attack in pos:
+        assert not result.causal_passed and result.failure_reason == "lookahead_truncation_mismatch", result
+        return
+    assert result.causal_passed, result
+    completed = {r["cutoff"] for r in result.effective_truncation_comparisons if r["completed"]}
+    expected = {days[i].isoformat() for i in pos.values()} | {days[-2].isoformat()}
+    assert expected <= completed
+    assert len(completed) == len(result.truncation_cutoffs) == max(3, len(expected) + 1)
+    for kind, i in pos.items():
+        assert f"event_cutoff:{kind}:{days[i].isoformat()}:completed" in result.checks_performed
+
+
+@pytest.mark.parametrize("bar", [True, False])
+def test_sparse_event_slot_year_end_at_midnight(tmp_path, bar):
+    start, end = "2025-12-29", "2026-01-03"
+    slot, _ = _build_dense_declarative_slot(tmp_path, days=(start, end), frequency="60min")
+
+    class ClosingPrice(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def _get_raw_data_for_factor(self):
+            return self._fetch_raw_data(["close"], table_name="price_data")
+
+        def calculate_factor(self, data):
+            if bar:
+                return data[["timestamp_utc", "instrument_id"]].assign(factor_value=data.close)
+            return data.pivot(index="date", columns="code", values="close")
+
+    factor = ClosingPrice(None, "midnight", start, end, stock_pool=["BTC-USD", "ETH-USD"],
+                          slot=slot, data_frequency="60min", analysis_mode="time_series" if bar else None,
+                          pit_enabled=False)
+    result = verify_factor_causality(factor, use_cache=False)
+    assert result.causal_passed, result
+    assert "event_cutoff:period:2026-01-01T00:00:00+00:00:completed" in result.checks_performed
+    assert any(c.startswith("event_cutoff:shock:") and c.endswith(":completed") for c in result.checks_performed)
+
+
+@pytest.mark.parametrize("leak", [True, False])
+def test_sparse_shock_does_not_count_multiday_gaps(leak):
+    days = pd.bdate_range("2024-05-01", periods=21)
+    a, b, c = "000001.XSHE", "000002.XSHE", "000003.XSHE"
+    raw = pd.DataFrame(
+        [(d, s, (500. if s != c and i >= 10 else 100.) * (1.2 if i >= 14 else 1.))
+         for i, d in enumerate(days) for s in (a, b, c) if s == c or not 5 <= i < 10],
+        columns=["date", "code", "close"],
+    )
+
+    class Panel(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def _get_raw_data_for_factor(self):
+            return raw.copy()
+
+        def calculate_factor(self, data):
+            x = data.pivot(index="date", columns="code", values="close")
+            if leak and days[15] in x.index:
+                x.loc[days[14], c] += x.loc[days[15], c]
+            return x
+
+    f = Panel(None, "shock", "2024-05-01", "2024-05-29",
+              stock_pool=[a, b, c], pit_enabled=False, data_bindings={})
+    r = verify_factor_causality(f, use_cache=False, seed=42)
+    assert "event_cutoff:shock:2024-05-21T00:00:00:completed" in r.checks_performed
+    if leak:
+        assert (r.causal_passed, r.failure_reason) == (False, "lookahead_truncation_mismatch")
+    else:
+        assert r.causal_passed and r.failure_reason is None

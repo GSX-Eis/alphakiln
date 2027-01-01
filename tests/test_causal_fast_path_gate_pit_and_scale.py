@@ -1944,7 +1944,12 @@ def test_panel_pit_and_prepared_chunk_o1_call_complexity_ce7p(with_chunk_spec: b
         assert gate.price_scale_invariant is True and fac._causal_gate_price_scale_invariant is True
         validate_causal_gate_evidence(gate.to_dict())
         assert len(gate.pit_sample_cutoffs) == budget
-        counts[n_days] = (calc_calls, prep_calls)
+        # The longer window also crosses month end. Account for each extra
+        # prefix and its full prepared-chunk parity replay before comparing T.
+        extra = int(n_days == 60)
+        assert len(gate.truncation_cutoffs) == 3 + extra
+        counts[n_days] = (calc_calls - extra * (1 + with_chunk_spec),
+                          prep_calls - extra * 6 * with_chunk_spec)
     assert counts[20] == counts[60]
     # Each extra anchor evaluates both original and rescaled PIT inputs.
     assert counts[20][0] <= (20 if not with_chunk_spec else 25) + 2 * (budget - 3)
@@ -2123,7 +2128,11 @@ def test_causal_gate_v2_schema_and_o1_call_complexity_ce7(budget: int) -> None:
         assert gate.price_scale_invariant is True and fac._causal_gate_price_scale_invariant is True
         validate_causal_gate_evidence(gate.to_dict())
         assert len(gate.pit_sample_cutoffs) == budget
-        counts[n_days] = calls
+        # With seed 42 the short-window random draw already hits the shock.
+        extra = 2 if n_days == 60 else 0
+        assert {dates[1].isoformat(), dates[n_days // 2].isoformat()} <= set(gate.truncation_cutoffs)
+        assert len(gate.truncation_cutoffs) == 3 + extra
+        counts[n_days] = calls - extra
     assert counts[20] == counts[60] and counts[20] <= 20 + 2 * (budget - 3)
 
 
@@ -3487,3 +3496,82 @@ def test_gate_window_order():
         _gate_windows(factor, "full")
     factor.start_date = factor.end_date
     assert _gate_windows(factor, "full")[0].short_history
+
+
+@pytest.mark.parametrize("scale", np.geomspace(0.01, 100, 20))
+def test_sparse_event_daily_bar_scale_parity(scale):
+    from backtest_and_analysis.evaluation import causal_gate as cg
+
+    days = pd.to_datetime(["2023-09-29", "2023-10-02", "2023-10-31", "2023-12-01",
+                           "2023-12-29", "2024-01-02", "2024-01-03", "2024-01-04"])
+    panel = pd.DataFrame([(d, s, 100., 1.) for d in days for s in "ABC"],
+                         columns=["date", "code", "close", "factor"])
+    panel.loc[panel.date >= days[2], "factor"] = 1.01
+    panel.loc[panel.date >= days[5], "close"] = 160.
+    panel.loc[(panel.date == days[1]) & (panel.code == "A"), "close"] = 900.
+    panel.loc[panel.date == days[-1], ["close", "factor"]] = [5000., 4.]
+    panel["close"] *= scale
+    panel["factor"] /= scale
+    bar = panel.rename(columns={"date": "session_id", "code": "instrument_id"})
+    bar = pd.concat([bar.assign(hour=12, close=10.), bar.assign(hour=24)]).sample(frac=1, random_state=7)
+    times = bar.session_id.dt.tz_localize("UTC") + pd.to_timedelta(bar.hour, unit="h")
+    for raw, clock in ((panel, panel.date), (bar, times)):
+        cuts = sorted(clock.unique().tolist()) if clock.dt.tz else list(days)
+        periods = cg._bar_period_cutoffs(raw, clock, cuts)
+        ends = cuts[1::2] if clock.dt.tz else cuts
+        assert periods == [ends[4], ends[0], ends[2]]
+        events = cg._sparse_events(raw, clock, cuts[:-1], "factor", [ends[3]], periods, cuts[:-1])
+        assert events == dict(pool=ends[3], ex=ends[2], period=ends[4], shock=ends[5])
+
+
+def test_sparse_event_no_price_and_active_budget():
+    from backtest_and_analysis.evaluation import causal_gate as cg
+
+    days = list(pd.bdate_range("2024-01-02", periods=12))
+    raw = pd.DataFrame(dict(date=days, code="A", factor=[1.] * 11 + [2.]))
+    assert cg._sparse_events(raw, raw.date, days[:-1], "factor", [], [], days[:-1]) == {}
+    selected = [*days[3:8], days[-2]]
+    assert cg._supplement_active_cutoffs(selected, days[2:-1], [], [], 3, np.random.default_rng(0)) == selected
+
+
+@pytest.mark.parametrize("gap_index", [1, 18, -1])
+def test_bar_gap_pin_does_not_displace_default_random_cutoff(gap_index):
+    from backtest_and_analysis.evaluation import causal_gate as cg
+
+    active = list(pd.bdate_range("2024-05-01", periods=20))
+    gap = active[gap_index]
+    events = dict(pool=active[3], ex=active[7], period=active[10], shock=active[14])
+    rng = np.random.default_rng(0)
+    pool, period = [events["pool"]], [events["period"]]
+    priority = cg._build_truncation_priority(active, primary=pool, secondary=[gap], period=period)
+    state = {}
+    initial = cg._initial_truncations(active, 3, rng, [gap, *priority], state=state)
+    anchor = gap if gap != active[-1] else pool[0]
+    draw, = set(initial) - {anchor, active[-1]}
+    assert state["truncation_draw"] == draw
+    first = cg._bar_pre_eval(initial, [gap])
+    assert first == (draw if gap != active[-1] else pool[0])
+    base = cg._supplement_active_cutoffs(initial, active, [], period, 3, rng,
+                                        preserve_priority=[*pool, gap, *period],
+                                        pinned_cutoffs=cg._pin_comparable_prefix(first, active))
+    final = cg._cover_events({}, base, events, active, pinned=gap, gaps=[gap])
+    assert set(final) == {draw, active[-1], *events.values()}
+    actual = cg._cover_events(state, base, events, active, pinned=first, gaps=[gap])
+    assert cg._including_pre_eval(actual, first, replay=False) == final
+
+
+@pytest.mark.parametrize("freq, last", [("h", "23:00"), ("30min", "23:30")])
+def test_midnight_bar_period_keeps_natural_month_end_pit_anchor(freq, last):
+    from backtest_and_analysis.evaluation import causal_gate as cg
+
+    cuts = pd.date_range("2025-12-29 01:00", "2026-01-08", freq=freq, tz="UTC").tolist()
+    times = pd.Series(cuts)
+    clock = pd.DataFrame({"session_id": (times - pd.Timedelta(seconds=1)).dt.strftime("%Y-%m-%d")})
+    periods = cg._bar_period_cutoffs(clock, times, cuts)
+    assert periods[0] == pd.Timestamp("2026-01-01 00:00", tz="UTC")
+    active = cuts[:-1]
+    trunc = [cuts[25], periods[0], cuts[-2]]
+    points = cg._build_interior_pit_pts([], periods, active[len(active) // 2],
+                                       trunc, n_pit_samples=5, active=active)
+    assert len(points) == 5
+    assert pd.Timestamp(f"2025-12-31 {last}", tz="UTC") in points

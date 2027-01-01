@@ -3519,7 +3519,7 @@ def test_nere3562_overlap_causal_gate_cache_restore_and_param_expiry(
 def test_nere3717_cache_key_includes_cutoff_sampling_strategy_and_invalidates_legacy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """NERE-3717/NERE-3730: gate_params encodes cutoff_sampling_strategy='tail_boundary_v2' so legacy and v1 caches invalidate."""
+    """NERE-3717/NERE-3730: gate_params encodes cutoff_sampling_strategy='tail_boundary_v3' so legacy, v1 and v2 caches invalidate."""
     from backtest_and_analysis.evaluation import causal_gate_cache as cgc
 
     monkeypatch.setattr(cgc, "_parse_repo_infra_imports", lambda *_: ())
@@ -3570,7 +3570,7 @@ def test_nere3717_cache_key_includes_cutoff_sampling_strategy_and_invalidates_le
     assert cur_key is not None and len(captured_payloads) == 1
     gate_params = captured_payloads[0]["gate_params"]
     assert isinstance(gate_params, dict)
-    assert gate_params["cutoff_sampling_strategy"] == "tail_boundary_v2"
+    assert gate_params["cutoff_sampling_strategy"] == "tail_boundary_v3"
 
     legacy_payload = {
         **captured_payloads[0],
@@ -3582,7 +3582,10 @@ def test_nere3717_cache_key_includes_cutoff_sampling_strategy_and_invalidates_le
     with monkeypatch.context() as mp:
         mp.setattr(cgc, "CUTOFF_SAMPLING_STRATEGY", "tail_boundary_v1")
         v1_key = cgc.build_causal_gate_cache_key(fac, **key_kwargs)
-    assert v1_key is not None and v1_key != cur_key and v1_key != legacy_key
+    with monkeypatch.context() as mp:
+        mp.setattr(cgc, "CUTOFF_SAMPLING_STRATEGY", "tail_boundary_v2")
+        v2_key = cgc.build_causal_gate_cache_key(fac, **key_kwargs)
+    assert v1_key and v2_key and len({legacy_key, v1_key, v2_key, cur_key}) == 4
 
     from backtest_and_analysis.evaluation import causal_gate as cg
 
@@ -3603,14 +3606,14 @@ def test_nere3717_cache_key_includes_cutoff_sampling_strategy_and_invalidates_le
             dict(cutoff=c, completed=True, valid_finite_count=1, skipped_reason=None) for c in cutoffs
         ), effective_pit_comparisons=(), adjustment_policy="none",
     )
-    for stale_key in (legacy_key, v1_key):
+    for stale_key in (legacy_key, v1_key, v2_key):
         cgc.save_causal_gate_cache(
             cache_dir, stale_key, stale_pass_result,
             causal_gate_scope=expected_scope,
         )
 
-    # Positive control: legacy and v1 green caches hit under their own strategy versions.
-    for stale_key in (legacy_key, v1_key):
+    # Positive control: legacy, v1 and v2 green caches hit under their own strategy versions.
+    for stale_key in (legacy_key, v1_key, v2_key):
         hit = cgc.load_causal_gate_cache(
             cache_dir, stale_key, result_cls=cg.CausalGateResult, started=0.0,
             validate_evidence_fn=cg.validate_causal_gate_evidence,
@@ -3623,7 +3626,7 @@ def test_nere3717_cache_key_includes_cutoff_sampling_strategy_and_invalidates_le
         v1_gate = verify_factor_causality(fac, cache_dir=cache_dir, use_cache=True)
     assert v1_gate.cache_hit is True and v1_gate.ok is True and v1_gate.causal_passed is True
 
-    # Under cutoff_sampling_strategy='tail_boundary_v2', stale legacy and v1 green caches miss and sparse tail leak is rejected.
+    # Under cutoff_sampling_strategy='tail_boundary_v3', stale legacy, v1 and v2 green caches miss and sparse tail leak is rejected.
     fac_new = fac_cls(
         None, "nere3717_tail_leak", "2026-01-05", "2026-01-07",
         stock_pool=["BTC-USD", "ETH-USD"], slot=slot,
