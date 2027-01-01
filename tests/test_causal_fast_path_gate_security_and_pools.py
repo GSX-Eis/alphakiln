@@ -5419,3 +5419,77 @@ def test_manual_pool_rolling_preserves_calendar_gaps(flat):
             return close.where(mask).rolling(2, min_periods=1).mean().where(mask)
 
     assert _run_daily_pool_review(F).causal_passed is True
+
+
+@pytest.mark.parametrize("variant", ["normal", "small", "evict", "source", "pool", "window", "pit", "aux", "financial", "leak"])
+def test_panel_batch_input_isolation(variant):
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
+
+    days = pd.bdate_range("2023-12-11", periods=42)
+    raw = pd.DataFrame([(d, c, float(100 + i), 1.) for i, d in enumerate(days) for c in "ABC"],
+                       columns=["date", "code", "close", "factor"])
+    raw.loc[raw.date >= days[20], "factor"] = 2.
+    raw.loc[raw.date >= days[28], "close"] *= 3
+    original = raw.copy()
+    seen = []
+
+    class Panel(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def _get_raw_data_for_factor(self):
+            if variant == "source" and self.factor_name == "clean":
+                return raw.assign(close=raw.close + 9.)
+            return raw.loc[raw.date >= self.start_date].copy()
+
+        def calculate_factor(self, data):
+            if self.factor_name == "dirty":
+                data["close"] *= 0
+            else:
+                seen.append(data.close.to_numpy(copy=True))
+            x = data.pivot(index="date", columns="code", values="close")
+            if self.factor_name == "dirty":
+                return x
+            if variant == "leak":
+                return x.shift(-1)
+            return x / x.rolling(2, min_periods=1).mean()
+
+    def make(name):
+        clean = name == "clean"
+        pools = {str(days[0].date()): list("AB"), str(days[10].date()): list("BC"),
+                 str(days[24].date()): list("ABC")}
+        if clean and variant == "pool":
+            pools[str(days[10].date())] = list("AC")
+        start = days[int(clean and variant == "window")]
+        f = Panel(None, name, str(start.date()), str(days[-1].date()), data_bindings={},
+                  use_dynamic_pool=True, monthly_stock_pools=pools, dynamic_pool_mode="factor",
+                  pit_enabled=not (clean and variant == "pit"))
+        if clean and variant in ("aux", "financial"):
+            setattr(f, "AUX_FEATURES" if variant == "aux" else "PIT_FINANCIAL_TABLES", ("test",))
+        return f
+
+    solo = verify_factor_causality(make("clean"), use_cache=False)
+    expected = seen.copy()
+    seen.clear()
+    caps = {"max_entries": 1, "max_meta_entries": 1, "max_probe_entries": 1} if variant == "evict" else {}
+    if variant == "small":
+        caps.update(max_meta_cache_bytes=1, max_probe_cache_bytes=1)
+    batch = batch_verify_factor_causality([make("dirty"), make("clean")], use_cache=False, **caps)
+    result = batch.results[1]
+    assert solo.ok == result.ok == (variant != "leak")
+    for field in ("checks_performed", "failure_reason", "effective_truncation_comparisons", "effective_pit_comparisons"):
+        assert getattr(result, field) == getattr(solo, field)
+    assert len(seen) == len(expected) > 0
+    for actual, ref in zip(seen, expected):
+        np.testing.assert_array_equal(actual, ref)
+    pd.testing.assert_frame_equal(raw, original)
+    stats = batch.stats
+    if variant == "normal":
+        assert stats["baseline_hits"] == 1 and stats["meta_hits"] >= 4, stats
+        assert stats["probe_hits"] > 1
+        assert sum(check.startswith("event_cutoff:") for check in result.checks_performed) == 4
+    elif variant != "leak":
+        assert stats["baseline_hits"] == 0
+    if variant == "small":
+        assert stats["meta_bypasses"] and stats["probe_bypasses"]
+    if variant == "evict":
+        assert stats["meta_evictions"] and stats["probe_evictions"]

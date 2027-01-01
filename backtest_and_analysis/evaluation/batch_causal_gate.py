@@ -227,6 +227,47 @@ def _digest_factorized_keys(n_rows: int, ic: np.ndarray, iu: list[str], sc: np.n
     return hasher.hexdigest()
 
 
+def _panel_input_key(factor: Any, raw: pd.DataFrame) -> tuple[Any, ...] | None:
+    """Fingerprint the actual reader output. Never skip a custom read or adjustment."""
+    from utils.factor_core.slot_binding import AShareFactorFeed
+
+    slot = getattr(factor, "slot", None)
+    feed = getattr(slot, "bar_feed", None)
+    if (not isinstance(factor, FactorBase)
+            or getattr(factor._apply_pit_adjustment, "__func__", None) is not FactorBase._apply_pit_adjustment
+            or (slot is not None and (type(feed) is not AShareFactorFeed
+                                      or "adjust_factor_panel" in vars(feed) or not feed.uses_factor_adjusted_pricing))
+            or getattr(factor, "AUX_FEATURES", None) or getattr(factor, "PIT_FINANCIAL_TABLES", None)
+            or type(raw.index) not in (pd.RangeIndex, pd.Index) or raw.index.dtype != np.dtype("int64")
+            or not raw.columns.is_unique or raw.columns.name is not None or raw.index.name is not None
+            or any(type(c) is not str for c in raw.columns)
+            or any(type(k) is not str or type(v) not in (str, int, bool, type(None)) for k, v in raw.attrs.items())):
+        return None
+    pool = _build_pool_signature(factor)
+    if factor.use_dynamic_pool and pool is None:
+        return None
+    digest = hashlib.sha256()
+    digest.update(raw.index.to_numpy().tobytes())
+    for _, col in raw.items():
+        if col.dtype == object:
+            if pd.api.types.infer_dtype(col, skipna=False) != "string":
+                return None
+            codes, labels = pd.factorize(col, sort=False)
+            digest.update(struct.pack("!Q", len(labels)))
+            digest.update(codes.tobytes())
+            for label in labels:
+                value = label.encode()
+                digest.update(struct.pack("!Q", len(value)))
+                digest.update(value)
+        elif isinstance(col.dtype, np.dtype) and col.dtype.kind in "biufM":
+            digest.update(col.to_numpy().tobytes())
+        else:
+            return None
+    return (digest.digest(), tuple(raw.columns), tuple(map(str, raw.dtypes)), len(raw), type(raw.index).__name__,
+            repr(raw.attrs), factor.start_date, factor.end_date, factor.pit_enabled, factor.pit_factor_column,
+            pool, factor.dynamic_pool_mode, getattr(slot, "slot_id", None), getattr(factor, "source_revision", None))
+
+
 def _build_bool_pool_mask(ic: np.ndarray, iu: list[str], sc: np.ndarray, su: list[str], members: Mapping[str, frozenset[str]]) -> np.ndarray:
     n_sess, n_inst = len(su), len(iu)
     if n_sess == 0 or n_inst == 0:
@@ -690,6 +731,32 @@ class BatchSharedCausalGateContext:
         self.probe_misses += 1; self._store_probe_entry(probe_key, frozen_payload, nbytes)
         return self._checkout_probe_payload(frozen_payload, unwrap_single=unwrap_single, checkout_idx=checkout_idx)
 
+    def panel_adjustment(
+        self, key: Any, builder: Callable[[], pd.DataFrame], *, baseline: bool, input_bytes: int,
+    ) -> pd.DataFrame:
+        # Charge both full and interior anchors to the existing probe LRU.
+        cache_key = ("panel_baseline" if baseline else "panel_pit", key)
+        if cache_key not in self._probe_cache:
+            baselines = [k for k in self._probe_cache if isinstance(k, tuple) and k and k[0] == "panel_baseline"]
+            if baseline and len(baselines) >= self.max_entries:
+                self._probe_bytes -= self._probe_cache.pop(baselines[0])[1]
+                self.probe_evictions += 1
+            elif not baseline:
+                # Avoid a panel per anchor. Estimate prefix capacity from live baselines.
+                # The probe LRU still charges the actual retained bytes.
+                budget = 2 * sum(self._probe_cache[k][1] for k in baselines)
+                if self._probe_bytes + input_bytes > budget:
+                    self.probe_bypasses += 1
+                    return builder()
+        hits, misses = self.probe_hits, self.probe_misses
+        result = self.get_or_build_probe_frame(cache_key, builder)
+        if baseline:
+            self.baseline_hits += self.probe_hits - hits
+            self.baseline_misses += self.probe_misses - misses
+        assert result is not None
+        # FactorBase exposes last_raw_data as well as the calculate_factor argument.
+        return result.copy() if cache_key in self._probe_cache else result
+
     def get_or_build_probe_frame(self, probe_key: Any, builder: Callable[[], pd.DataFrame | None], *, rebind_kind: str = "grid") -> pd.DataFrame | None:
         """Dual-budget (bytes + entries) LRU cache for a single read-only probe input DataFrame."""
         return self._get_or_build_probe(probe_key, lambda: None if (f := builder()) is None else (f,), kinds=(rebind_kind,), unwrap_single=True)
@@ -885,8 +952,12 @@ def batch_verify_factor_causality(
     groups: dict[tuple[Any, ...], list[tuple[int, Any]]] = {}
     for idx, factor in enumerate(factor_list):
         with isolate(idx):
-            groups.setdefault(_batch_group_key(factor, idx), []).append((idx, factor))
-    for bucket in groups.values():
+            key = _batch_group_key(factor, idx)
+            if (isinstance(factor, FactorBase) and not getattr(getattr(factor, "_frequency_route", None), "bar_grid", False)
+                    and not getattr(factor, "AUX_FEATURES", None) and not getattr(factor, "PIT_FINANCIAL_TABLES", None)):
+                key = ("panel", factor.start_date, factor.end_date, factor.pit_enabled, factor.pit_factor_column)
+            groups.setdefault(key, []).append((idx, factor))
+    for group, bucket in groups.items():
         for offset in range(0, len(bucket), k):
             chunk = bucket[offset : offset + k]
             with BatchSharedCausalGateContext(
@@ -897,7 +968,9 @@ def batch_verify_factor_causality(
                 max_probe_cache_bytes=probe_bytes_cap,
             ) as ctx:
                 solo: list[tuple[int, Any]] = []
-                if len(chunk) >= 2:
+                if group[0] == "panel":
+                    solo.extend(chunk)
+                elif len(chunk) >= 2:
                     for wave in _partition_distinct_waves(chunk):
                         if len(wave) >= 2:
                             solo.extend(_run_two_stage_lockstep_wave(ctx, wave, results, isolate=isolate, **verify_kwargs))
