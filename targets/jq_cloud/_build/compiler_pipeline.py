@@ -33,7 +33,7 @@ from targets.jq_cloud._build.numba_compat import (
     gen_conditional_jit_snippet,
     replace_decorators_with_conditional_jit,
 )
-from targets.jq_cloud._build.py36_compat import apply_py36_fixes
+from targets.jq_cloud._build.py36_compat import apply_py36_fixes, source_names
 from targets.jq_cloud._build.virtual_cloud_check import _parse_py36
 from targets.jq_cloud._build.assembler import (
     header_banner,
@@ -672,8 +672,8 @@ def neutralize_numba_decorators(source_code: str) -> str:
     return replace_decorators_with_conditional_jit(source_code)
 
 
-def ensure_py36_compatibility(source_code: str, *, source_label: str = "") -> str:
-    text, issues = apply_py36_fixes(source_code)
+def ensure_py36_compatibility(source_code: str, *, source_label: str = "", reserved_names=()) -> str:
+    text, issues = apply_py36_fixes(source_code, reserved_names=reserved_names)
     if issues:
         prefix = f" ({source_label})" if source_label else ""
         raise ValueError(f"py36_compat_unsupported{prefix}: " + "; ".join(issues))
@@ -1720,7 +1720,6 @@ def select_and_prepare_factors(specs: List[Dict[str, Any]], selected: Optional[L
         # Normalize bracket indexer quotes to double quotes to avoid f-string outer-quote conflicts after AST unparse
         # Example: f'... {df["code"]} ...' stays valid even if outer string uses single quotes
         # Avoid naive global quote replacements that can corrupt f-strings
-        code = ensure_py36_compatibility(code, source_label=sp['class_name'])
         chosen.append({
             'class_name': sp['class_name'],
             'code': code,
@@ -1730,6 +1729,13 @@ def select_and_prepare_factors(specs: List[Dict[str, Any]], selected: Optional[L
             'contract_error': sp.get('contract_error'),
             'symbolic_declared_fields': sp.get('symbolic_declared_fields', set()),
         })
+    reserved = set()
+    for item in chosen:
+        reserved.update(source_names(ast.parse(item["code"])))
+    for item in chosen:
+        item["code"] = ensure_py36_compatibility(
+            item["code"], source_label=item["class_name"], reserved_names=reserved,
+        )
     return chosen
 
 

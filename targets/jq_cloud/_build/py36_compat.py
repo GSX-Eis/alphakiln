@@ -20,7 +20,7 @@ _MATCH_BINDING_TYPES = tuple(t for t in (getattr(ast, "MatchAs", None), getattr(
 @dataclass
 class _ScopeFrame:
     bound: Set[str] = field(default_factory=set)
-    typing_symbols: Dict[str, str] = field(default_factory=dict)
+    symbols: Dict[str, str] = field(default_factory=dict)
     typing_modules: Set[str] = field(default_factory=set)
     is_class: bool = False
     available_now: Set[str] = field(default_factory=set)
@@ -29,10 +29,10 @@ class _ScopeFrame:
     def merge(self, b: Set[str], ts: Dict[str, str], tm: Set[str]) -> None:
         for name in b:
             if name not in ts:
-                self.typing_symbols.pop(name, None)
+                self.symbols.pop(name, None)
             if name not in tm:
                 self.typing_modules.discard(name)
-        self.bound.update(b); self.typing_symbols.update(ts); self.typing_modules.update(tm)
+        self.bound.update(b); self.symbols.update(ts); self.typing_modules.update(tm)
 
 
 def annotation_fields(tree: ast.AST) -> Iterator[Tuple[ast.AST, str]]:
@@ -62,7 +62,7 @@ def _collect_bindings(stmts: Iterable[ast.stmt], tm_hint: Optional[Set[str]] = N
     frame, hint = _ScopeFrame(), set(tm_hint or ())
 
     def _add(name: str) -> None:
-        frame.bound.add(name); frame.typing_symbols.pop(name, None); frame.typing_modules.discard(name)
+        frame.bound.add(name); frame.symbols.pop(name, None); frame.typing_modules.discard(name)
 
     def _walk(node: ast.AST) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -83,10 +83,11 @@ def _collect_bindings(stmts: Iterable[ast.stmt], tm_hint: Optional[Set[str]] = N
                     if isinstance(node, ast.Import) and a.name in _TYPING_MODULES and (a.asname or "." not in a.name):
                         frame.typing_modules.add(local)
                     elif isinstance(node, ast.ImportFrom) and node.level == 0 and mod in _TYPING_MODULES and a.name in _SPECIAL_FORMS:
-                        frame.typing_symbols[local] = a.name
+                        frame.symbols[local] = a.name
             return
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
             _add(node.id)
+            frame.symbols[node.id] = "value"
         elif hasattr(ast, "TypeAlias") and isinstance(node, ast.TypeAlias) and isinstance(node.name, ast.Name):
             _add(node.name.id)
             return
@@ -97,21 +98,21 @@ def _collect_bindings(stmts: Iterable[ast.stmt], tm_hint: Optional[Set[str]] = N
 
     for stmt in stmts:
         _walk(stmt)
-    return frame.bound, frame.typing_symbols, frame.typing_modules
+    return frame.bound, frame.symbols, frame.typing_modules
 
 
 def _resolve_scope(frames: List[_ScopeFrame]) -> _ScopeFrame:
     view = _ScopeFrame(available_now=set(_BUILTIN_NAMES) | set(_BUNDLE_RUNTIME_GLOBALS))
     for idx, frame in enumerate(frames):
         if not (frame.is_class and idx != len(frames) - 1):
-            view.merge(frame.bound, frame.typing_symbols, frame.typing_modules)
+            view.merge(frame.bound, frame.symbols, frame.typing_modules)
             view.available_now.update(frame.available_now); view.defined_later.update(frame.defined_later)
     view.defined_later -= view.available_now
     return view
 
 def _special_form_kind(expr: ast.expr, view: _ScopeFrame) -> Optional[str]:
     if isinstance(expr, ast.Name):
-        return view.typing_symbols.get(expr.id) or (expr.id if expr.id in _SPECIAL_FORMS and expr.id not in view.bound else None)
+        return view.symbols.get(expr.id) or (expr.id if expr.id in _SPECIAL_FORMS and expr.id not in view.bound else None)
     if isinstance(expr, ast.Attribute) and expr.attr in _SPECIAL_FORMS and isinstance(expr.value, ast.Name):
         if expr.value.id in view.typing_modules or (expr.value.id in _TYPING_MODULES and expr.value.id not in view.bound):
             return expr.attr
@@ -122,7 +123,7 @@ def _iter_type_subexpressions(expr: ast.expr, view: _ScopeFrame) -> Iterator[ast
     yield expr
     if isinstance(expr, ast.Subscript):
         kind = _special_form_kind(expr.value, view)
-        if kind == "Literal":
+        if kind in {"Literal", "value"}:
             return
         if kind == "Annotated":
             first = expr.slice.elts[0] if isinstance(expr.slice, ast.Tuple) and expr.slice.elts else (None if isinstance(expr.slice, ast.Tuple) else expr.slice)
@@ -171,9 +172,9 @@ def _walk_scoped_annotations(tree: ast.AST, callback: Callable[[ast.AST, str, _S
             frame.defined_later.difference_update(b)
 
     if isinstance(tree, ast.Module):
-        mb, mts, mtm = _collect_bindings(tree.body)
-        frames.append(_ScopeFrame(mb, mts, mtm, False, set(), set(mb)))
-        _visit(tree.body, frames[-1], seq_shadow=False); frames.pop()
+        frames.append(_ScopeFrame(defined_later=_collect_bindings(tree.body)[0]))
+        _visit(tree.body, frames[-1], seq_shadow=True)
+        frames.pop()
     else:
         empty = _resolve_scope([])
         for node, field_name in annotation_fields(tree):
@@ -186,28 +187,27 @@ def iter_pep604_union_nodes(tree: ast.AST) -> Iterator[ast.BinOp]:
     yield from found
 
 
-def _allocate_typing_alias(tree: ast.Module) -> Tuple[str, bool]:
-    used, rebound = set(), set()
+def source_names(tree: ast.Module) -> Set[str]:
+    names = set()
     for n in ast.walk(tree):
         if isinstance(n, ast.Name):
-            used.add(n.id)
-            if isinstance(n.ctx, (ast.Store, ast.Del)):
-                rebound.add(n.id)
+            names.add(n.id)
         elif isinstance(n, ast.alias):
-            used.add(n.asname or n.name.split(".")[0])
+            names.add(n.asname or n.name.split(".")[0])
         elif isinstance(n, (ast.Global, ast.Nonlocal)):
-            used.update(n.names)
+            names.update(n.names)
         elif isinstance(ident := getattr(n, "arg", None) or getattr(n, "name", None), str):
-            used.add(ident); rebound.add(ident)
-    for s in tree.body:
-        if isinstance(s, ast.Import):
-            for a in s.names:
-                if a.name == "typing" and (a.asname or "").startswith(_DEFAULT_TYPING_ALIAS) and a.asname not in rebound:
-                    return a.asname, False
+            names.add(ident)
+    return names
+
+
+def _allocate_typing_alias(tree: ast.Module, reserved_names: Iterable[str]) -> str:
+    used = source_names(tree).union(reserved_names)
     cand, suffix = _DEFAULT_TYPING_ALIAS, 1
-    while cand in used:
+    while any(name in used for name in (cand, cand + "_Literal", cand + "_Annotated")):
         cand, suffix = f"{_DEFAULT_TYPING_ALIAS}_{suffix}", suffix + 1
-    return cand, True
+    return cand
+
 
 def _flatten_bitor(node: ast.BinOp) -> List[ast.expr]:
     l = _flatten_bitor(node.left) if isinstance(node.left, ast.BinOp) and isinstance(node.left.op, ast.BitOr) else [node.left]
@@ -215,8 +215,9 @@ def _flatten_bitor(node: ast.BinOp) -> List[ast.expr]:
     return l + r
 
 
-def _rewrite_annotations_in_tree(tree: ast.Module, *, rewrite_pep585: bool, rewrite_pep604: bool, handle_deferred: bool) -> Tuple[bool, List[str]]:
-    alias, needs_import = _allocate_typing_alias(tree)
+def _rewrite_annotations_in_tree(tree: ast.Module, *, rewrite_pep585: bool, rewrite_pep604: bool, handle_deferred: bool, reserved_names: Iterable[str] = ()) -> Tuple[bool, List[str]]:
+    alias = _allocate_typing_alias(tree, reserved_names)
+    qualified = {}
     tc_only = ((_collect_bindings(tree.body, include_tc=True)[0] - _collect_bindings(tree.body, include_tc=False)[0]) - _BUILTIN_NAMES - _BUNDLE_RUNTIME_GLOBALS) if handle_deferred else set()
     changed, used_typing, diagnostics = False, False, []
 
@@ -225,7 +226,18 @@ def _rewrite_annotations_in_tree(tree: ast.Module, *, rewrite_pep585: bool, rewr
             nonlocal changed, used_typing
             if isinstance(expr, ast.Subscript):
                 kind = _special_form_kind(expr.value, view)
-                if kind == "Literal":
+                if kind in _SPECIAL_FORMS and isinstance(expr.value, ast.Attribute) and rewrite_pep585 and rewrite_pep604:
+                    _tx(expr.value, non_bare=True)
+                    qualified[kind] = f"{alias}_{kind}"
+                    expr.value = ast.copy_location(ast.Name(id=qualified[kind], ctx=ast.Load()), expr.value)
+                    changed = True
+                if handle_deferred and kind in {"Literal", "Annotated", "value"}:
+                    values = expr.slice.elts[1:] if kind == "Annotated" and isinstance(expr.slice, ast.Tuple) else [expr.slice]
+                    for value in values:
+                        for ref in ast.walk(value):
+                            if isinstance(ref, ast.Name) and isinstance(ref.ctx, ast.Load):
+                                _tx(ref, non_bare=True)
+                if kind in {"Literal", "value"}:
                     expr.value = _tx(expr.value, non_bare=True)
                     return expr
                 if kind == "Annotated":
@@ -247,7 +259,7 @@ def _rewrite_annotations_in_tree(tree: ast.Module, *, rewrite_pep585: bool, rewr
                 changed = used_typing = True
                 return ast.copy_location(ast.Subscript(value=ast.Attribute(value=ast.Name(id=alias, ctx=ast.Load()), attr="Union", ctx=ast.Load()), slice=ast.Tuple(elts=parts, ctx=ast.Load()), ctx=ast.Load()), expr)
             if isinstance(expr, ast.Name):
-                if handle_deferred and expr.id != alias and expr.id not in view.available_now:
+                if handle_deferred and expr.id not in qualified.values() and expr.id not in view.available_now:
                     if expr.id in tc_only:
                         diagnostics.append(f"line {expr.lineno}: deferred annotation references TYPE_CHECKING-only symbol '{expr.id}' unavailable in Python 3.6")
                     elif expr.id in view.defined_later and not non_bare:
@@ -272,11 +284,15 @@ def _rewrite_annotations_in_tree(tree: ast.Module, *, rewrite_pep585: bool, rewr
         setattr(owner, field_name, _tx(getattr(owner, field_name)))
 
     _walk_scoped_annotations(tree, _visit_annotation)
-    if used_typing and needs_import:
+    if used_typing or qualified:
         idx = 1 if ast.get_docstring(tree) is not None else 0
         while idx < len(tree.body) and isinstance(tree.body[idx], ast.ImportFrom) and tree.body[idx].level == 0 and tree.body[idx].module == "__future__":
             idx += 1
-        tree.body.insert(idx, ast.Import(names=[ast.alias(name="typing", asname=alias)]))
+        if used_typing:
+            tree.body.insert(idx, ast.Import(names=[ast.alias(name="typing", asname=alias)]))
+        for kind in sorted(qualified):
+            item = ast.alias(name=kind, asname=qualified[kind])
+            tree.body.insert(idx, ast.ImportFrom(module="typing", names=[item], level=0))
     return changed, diagnostics
 
 
@@ -404,7 +420,7 @@ except ImportError:
     return changed
 
 
-def apply_py36_fixes(source_code: str) -> Tuple[str, List[str]]:
+def apply_py36_fixes(source_code: str, *, reserved_names: Iterable[str] = ()) -> Tuple[str, List[str]]:
     """Apply AST-based Python 3.6 & legacy pandas lowering and return ``(code, diagnostics)``."""
     try:
         tree = ast.parse(source_code)
@@ -422,7 +438,7 @@ def apply_py36_fixes(source_code: str) -> Tuple[str, List[str]]:
             new_body.append(s)
     if had_future:
         tree.body = new_body
-    ann_changed, deferred_issues = _rewrite_annotations_in_tree(tree, rewrite_pep585=True, rewrite_pep604=True, handle_deferred=had_future)
+    ann_changed, deferred_issues = _rewrite_annotations_in_tree(tree, rewrite_pep585=True, rewrite_pep604=True, handle_deferred=had_future, reserved_names=reserved_names)
     pandas_changed = _rewrite_pandas_compat_tree(tree, rewrite_sort=True, rewrite_numpy=True)
     imports_changed = _legacy_typing_imports(tree)
     text = ast.unparse(ast.fix_missing_locations(tree)) if (imports_changed or had_future or ann_changed or pandas_changed) else source_code
