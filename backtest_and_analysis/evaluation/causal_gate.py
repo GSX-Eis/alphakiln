@@ -55,6 +55,7 @@ _TRACKED_PROBES: frozenset[str] = frozenset({
     "future_factor_probe",
     "dynamic_pool_out_of_pool_isolation",
     "dynamic_pool_union_truncation",
+    "dynamic_pool_reentry",
 })
 
 CAUSAL_GATE_SCHEMA_VERSION = "causal_fast_path_gate.v2"
@@ -932,11 +933,12 @@ def _select_out_of_pool_isolation_sessions(
     priority_cutoffs: list[pd.Timestamp],
     *,
     max_sessions: int = 2,
+    panel_mask: np.ndarray | None = None,
 ) -> list[str]:
     """Select priority isolation sessions (up to max_sessions), appending 1 lag-capable session if needed."""
     if max_sessions <= 0 or grid is None or grid.empty or "session_id" not in grid.columns:
         return []
-    pool_mask = _gate_pool_mask(factor, grid)
+    pool_mask = panel_mask if panel_mask is not None else _gate_pool_mask(factor, grid)
     obs = grid["observed"].astype(bool).to_numpy() if "observed" in grid.columns else np.ones(len(grid), dtype=bool)
     sessions_col = grid["session_id"].astype(str)
     in_sessions = set(sessions_col.loc[obs & pool_mask].unique())
@@ -1194,9 +1196,12 @@ def _run_dynamic_pool_union_truncation(
     rtol: float,
     atol: float,
     eval_trunc_mask_fn: Any = None,
+    already_unfiltered: bool = False,
 ) -> None:
     """Verify unfiltered union values persisted for T-1 reentry, scoped to prefix pool members <= tau."""
-    with _unfiltered_pool_state(factor):
+    # A raw Panel calculation already precedes the output mask. Keep explicit
+    # in-factor membership filters intact for legitimate section statistics.
+    with nullcontext() if already_unfiltered else _unfiltered_pool_state(factor):
         union_full_df = eval_full_fn()
         for tau in cutoffs:
             if state["reason"] is not None:
@@ -1266,13 +1271,19 @@ def _run_dynamic_pool_isolation_probe(
     checks: list[str],
     rtol: float,
     atol: float,
+    panel_mask: np.ndarray | None = None,
 ) -> None:
     """Reject dynamic-pool factors leaking out-of-pool values, row counts, or lagged reentry sections."""
     if grid.empty or "session_id" not in grid.columns:
         return
-    pool_mask = _gate_pool_mask(factor, grid)
+    pool_mask = panel_mask if panel_mask is not None else _gate_pool_mask(factor, grid)
     mode = getattr(factor, "dynamic_pool_mode", "factor")
-    if mode != "factor":
+    iso_sessions = (
+        _select_out_of_pool_isolation_sessions(factor, grid, times, priority_cutoffs, panel_mask=panel_mask)
+        if mode == "factor" else []
+    )
+    # Even a sparse Panel with no mixed session must be invariant to a ghost.
+    if mode != "factor" or (panel_mask is not None and not iso_sessions):
         if not pool_mask.any():
             return
         checks.append("dynamic_pool_out_of_pool_isolation")
@@ -1292,7 +1303,8 @@ def _run_dynamic_pool_isolation_probe(
         del ghost_grid, ghost_df
         return
 
-    iso_sessions = _select_out_of_pool_isolation_sessions(factor, grid, times, priority_cutoffs)
+    if panel_mask is not None and len(iso_sessions) > 2:
+        iso_sessions = [iso_sessions[0], iso_sessions[-1]]
     if not iso_sessions:
         return
     checks.append("dynamic_pool_out_of_pool_isolation")
@@ -5729,6 +5741,176 @@ def _verify_dynamic_bar_grid_factor(
     )
 
 
+def _panel_code_column(frame: pd.DataFrame) -> str:
+    return next(c for c in ("code", "stock_code", "instrument_id") if c in frame)
+
+
+def _panel_members(factor: Any, dates: pd.DatetimeIndex) -> list[frozenset[str]]:
+    days = dates.tz_localize(None).normalize()
+    members = [frozenset()] * len(days)
+    for start, end, stocks in FactorBase._parse_stock_pool_intervals(factor.stock_pools_by_period):
+        lo = days.searchsorted(start)
+        hi = days.searchsorted(end) if end is not None else len(days)
+        members[lo:hi] = [frozenset(stocks)] * (hi - lo)
+    return members
+
+
+def _panel_pool_mask(factor: Any, frame: pd.DataFrame) -> np.ndarray:
+    dates = pd.DatetimeIndex(frame["date"])
+    days = dates.unique().sort_values()
+    members = _panel_members(factor, days)
+    return np.fromiter((code in members[i] for i, code in zip(days.get_indexer(dates), frame[_panel_code_column(frame)])),
+                       dtype=bool, count=len(frame))
+
+
+def _find_panel_dynamic_pool_boundary_cutoffs(factor: Any, cutoffs: list[pd.Timestamp]) -> list[pd.Timestamp]:
+    if not _is_dynamic_pool_active(factor):
+        return []
+    members = _panel_members(factor, pd.DatetimeIndex(cutoffs))
+    # A leading warmup before the first pool has no prefix universe to compare.
+    first = next((i for i, pool in enumerate(members) if pool), len(members))
+    return [cutoffs[i] for i in range(first, len(members) - 1) if members[i] != members[i + 1]]
+
+
+def _eval_panel_prefix(factor: Any, frame: pd.DataFrame, tau: pd.Timestamp, *, adjust: bool = False) -> pd.DataFrame:
+    with _scoped_dynamic_pool_prefix(factor, tau.tz_localize(None)) as allowed:
+        if allowed is not None:
+            frame = frame.loc[frame[_panel_code_column(frame)].isin(allowed)].copy()
+            if frame.empty:
+                return pd.DataFrame()
+        if adjust:
+            frame = pit_replay.apply_pit_with_as_of(factor._apply_pit_adjustment, frame, tau)
+        return _eval_panel_wide_raw(factor, frame)
+
+
+def _panel_prefix_columns(factor: Any, panel: pd.DataFrame, tau: pd.Timestamp) -> pd.DataFrame:
+    _, allowed = _prefix_dynamic_pool_parts(factor.stock_pools_by_period, tau.tz_localize(None))
+    return panel.loc[:, panel.columns.isin(allowed)]
+
+
+def _check_panel_reentry(
+    factor: Any, frame: pd.DataFrame, panel: pd.DataFrame, *, state: dict[str, Any], checks: list[str], rtol: float, atol: float,
+) -> None:
+    """Check reentry against explicit calendar slots without changing continuous signals."""
+    code = _panel_code_column(frame)
+    dates = pd.DatetimeIndex(frame["date"]).unique().sort_values()
+    members = _panel_members(factor, dates)
+    # Each run of absent sessions is bounded by two actual membership observations.
+    last: dict[str, int] = {}
+    gaps: list[tuple[pd.Timestamp, str]] = []
+    targets: list[tuple[pd.Timestamp, str]] = []
+    for i, pool in enumerate(members):
+        prev = members[i - 1] if i else frozenset()
+        if pool is prev:
+            continue
+        for stock in prev - pool:
+            last[stock] = i
+        for stock in sorted((pool - prev) & last.keys()):
+            gaps.extend((day, stock) for day in dates[last[stock]:i])
+            targets.append((dates[i], stock))
+    if not targets:
+        return
+    checks.append("dynamic_pool_reentry")
+    gap_keys = pd.MultiIndex.from_tuples(gaps, names=["date", code])
+    target = pd.Series(True, index=pd.MultiIndex.from_tuples(targets)).unstack(fill_value=False)
+
+    def compare(actual: pd.DataFrame, reference: pd.DataFrame) -> None:
+        _record_compare(
+            state, actual.reindex_like(target).where(target), reference.reindex_like(target).where(target),
+            keys=None, cutoff=targets[0][0], check_type="dynamic_pool_reentry",
+            reason="dynamic_pool_reentry_mismatch", rtol=rtol, atol=atol,
+        )
+
+    def preserve_gaps(df: pd.DataFrame) -> pd.DataFrame:
+        grid = df.set_index(["date", code])
+        missing = gap_keys.difference(grid.index)
+        if missing.empty:
+            return df
+        return grid.reindex(grid.index.append(missing)).sort_index().reset_index()
+
+    # Preserve raw prices for every unfiltered calculation, including strict rolling
+    # windows that would otherwise turn the entire mixed signal into NaN.
+    padded = preserve_gaps(frame)
+    original_filter = factor._filter_data_by_pools
+    own_filter = "_filter_data_by_pools" in vars(factor)
+
+    def calendar_filter(df: pd.DataFrame) -> pd.DataFrame:
+        return preserve_gaps(original_filter(df))
+
+    try:
+        factor._filter_data_by_pools = calendar_filter
+        compare(panel, _eval_panel_wide_raw(factor, padded))
+    finally:
+        if own_filter:
+            factor._filter_data_by_pools = original_filter
+        else:
+            vars(factor).pop("_filter_data_by_pools", None)
+    if state["reason"] is not None:
+        return
+
+    # Factors can also select members directly. Hold gap prices fixed at NaN on
+    # both sides and vary only whether those empty slots survive selection.
+    gap_mask = pd.MultiIndex.from_frame(padded[["date", code]]).isin(gap_keys)
+    probe = bar_bridge.mask_bar_grid_out_of_pool(padded, ~gap_mask)
+    actual = _eval_panel_wide_raw(factor, probe)
+    original = factor.stock_pools_by_period
+    expanded = {k: list(v) for k, v in original.items()}
+    # Expand only the affected periods, keeping month expiration and effective
+    # dates intact. A missing month needs an explicit empty period first.
+    monthly = len(next(iter(original))) == 7
+    periods = pd.DatetimeIndex(sorted(original))
+    period_keys = periods.strftime("%Y-%m-%d")
+    additions: dict[str, set[str]] = {}
+    for day, stock in gaps:
+        if monthly:
+            key = day.strftime("%Y-%m")
+        else:
+            key = period_keys[periods.searchsorted(day.tz_localize(None), side="right") - 1]
+        additions.setdefault(key, set()).add(stock)
+    for key, stocks in additions.items():
+        expanded.setdefault(key, []).extend(sorted(stocks))
+    try:
+        factor.stock_pools_by_period = expanded
+        compare(actual, _eval_panel_wide_raw(factor, probe))
+    finally:
+        factor.stock_pools_by_period = original
+
+
+def _run_panel_pool_probes(
+    factor: Any, frame: pd.DataFrame, panel: pd.DataFrame, ctx: dict[str, Any], *,
+    state: dict[str, Any], checks: list[str], rtol: float, atol: float,
+) -> None:
+    # Adapt daily keys only at the probe boundary. Factor code sees its native schema.
+    code = _panel_code_column(frame)
+    rename = {"date": "timestamp_utc", code: "instrument_id"}
+    grid = frame.rename(columns=rename)
+    times = pd.to_datetime(grid["timestamp_utc"])
+    grid["session_id"] = times.dt.strftime("%Y-%m-%d")
+    grid["timestamp_utc"] = times
+    full = _wide_panel_to_long(panel, key_name="timestamp_utc")
+
+    def evaluate(sub: pd.DataFrame) -> pd.DataFrame:
+        native = sub.drop(columns="session_id").rename(columns={v: k for k, v in rename.items()})
+        return _wide_panel_to_long(_eval_panel_wide_raw(factor, native), key_name="timestamp_utc")
+
+    boundaries = ctx["pool_cutoffs"]
+    _run_dynamic_pool_isolation_probe(
+        factor, grid, times, boundaries, full,
+        eval_masked_fn=evaluate, state=state, checks=checks, rtol=rtol, atol=atol,
+        panel_mask=_panel_pool_mask(factor, frame),
+    )
+    if state["reason"] is None:
+        _check_panel_reentry(factor, frame, panel, state=state, checks=checks, rtol=rtol, atol=atol)
+    if state["reason"] is None and factor.dynamic_pool_mode == "factor":
+        checks.append("dynamic_pool_union_truncation")
+        _run_dynamic_pool_union_truncation(
+            factor, grid, times, sorted(set(ctx["trunc_cutoffs"] + boundaries)),
+            already_unfiltered=True, eval_full_fn=lambda: full,
+            eval_trunc_fn=lambda sub, tau, allowed: evaluate(sub),
+            state=state, rtol=rtol, atol=atol,
+        )
+
+
 def _eval_panel_wide_raw(factor: Any, win_in: pd.DataFrame) -> pd.DataFrame:
     _set_panel_raw_data(factor, win_in)
     return factor._normalize_factor_dataframe(factor.calculate_factor(win_in.copy()), win_in)
@@ -5761,6 +5943,7 @@ def _prepare_panel_verification_context(
     raw: pd.DataFrame,
     *,
     target: str | None = None,
+    declarative_rebalance: bool = False,
     n_truncations: int,
     rng: np.random.Generator,
     pit_enabled: bool,
@@ -5788,8 +5971,10 @@ def _prepare_panel_verification_context(
     multi_session_pending = pending_inferred_daily and len(obs_sess_cutoffs) >= _MIN_OBSERVED_CUTOFFS
     interior = cutoffs[:-1]
     period_cutoffs = _find_period_boundary_cutoffs(interior, cutoffs)
+    direct_pool = not declarative_rebalance and _is_dynamic_pool_active(factor)
+    pool_cutoffs = _find_panel_dynamic_pool_boundary_cutoffs(factor, cutoffs) if direct_pool else []
     trunc_cutoffs = _select_cutoffs(
-        interior, n_truncations, rng, priority=_build_truncation_priority(interior, period=period_cutoffs),
+        interior, n_truncations, rng, priority=_build_truncation_priority(interior, primary=pool_cutoffs, period=period_cutoffs),
     )
     initial_last_raw_data = getattr(factor, "last_raw_data", None)
     min_rows = int(getattr(type(factor), "MIN_REQUIRED_ROWS", 0) or 0)
@@ -5817,6 +6002,8 @@ def _prepare_panel_verification_context(
     )
     return {
         "raw_dates": raw_dates,
+        "pool_cutoffs": pool_cutoffs,
+        "direct_pool": direct_pool,
         "is_daily_output": is_daily_output,
         "row_sessions": row_sessions,
         "cutoffs": cutoffs,
@@ -5857,7 +6044,7 @@ def _eval_panel_trunc_at(
     else:
         s_raw = sess_override if sess_override is not None else ctx["row_sessions"]
         sub = raw.loc[s_raw.le(_ts_like_series(tau, s_raw))].copy()
-    return len(sub), _eval_panel_wide_raw(factor, sub)
+    return len(sub), _eval_panel_prefix(factor, sub, tau) if ctx["direct_pool"] else _eval_panel_wide_raw(factor, sub)
 
 
 def _run_panel_truncation_checks(
@@ -5920,11 +6107,13 @@ def _run_panel_truncation_checks(
                 ctx["adj_dates"] = adj_sess_dates
             ctx["interior"] = obs_sess_cutoffs[:-1]
             ctx["period_cutoffs"] = _find_period_boundary_cutoffs(ctx["interior"], ctx["cutoffs"])
+            if ctx["direct_pool"]:
+                ctx["pool_cutoffs"] = _find_panel_dynamic_pool_boundary_cutoffs(factor, obs_sess_cutoffs)
             ctx["trunc_cutoffs"] = _select_cutoffs(
                 ctx["interior"],
                 n_truncations,
                 rng,
-                priority=_build_truncation_priority(ctx["interior"], period=ctx["period_cutoffs"]),
+                priority=_build_truncation_priority(ctx["interior"], primary=ctx["pool_cutoffs"], period=ctx["period_cutoffs"]),
             )
 
     if not full_panel.empty and ctx["interior"]:
@@ -5947,10 +6136,15 @@ def _run_panel_truncation_checks(
                 output_active = [ts for ts in active_interior if lo <= pd.Timestamp(ts).normalize() <= hi]
             ctx["trunc_cutoffs"] = _supplement_active_cutoffs(
                 ctx["trunc_cutoffs"], active_interior, output_active, ctx["period_cutoffs"], n_truncations, rng,
+                preserve_priority=ctx["pool_cutoffs"],
                 pinned_cutoffs=() if multi_session_pending else _pin_comparable_prefix(pre_tau, active_interior),
             )
             if warmup_sessions > 0 and output_active:
                 ctx["output_active_interior"] = output_active
+
+    if ctx["direct_pool"] and not full_panel.empty:
+        _run_panel_pool_probes(factor, adj_full if adj_full is not None else raw, full_panel, ctx,
+                               state=state, checks=checks, rtol=rtol, atol=atol)
 
     if multi_session_pending and pre_tau is not None and trunc_0 is not None:
         raw_dates = ctx["raw_dates"]
@@ -5962,7 +6156,7 @@ def _run_panel_truncation_checks(
             or (pit_enabled and _is_target_only_omission_wide(full_panel, full_slice_0, trunc_0[1], bound_ts))
         ):
             _record_compare(
-                state, full_slice_0, trunc_0[1],
+                state, _panel_prefix_columns(factor, full_slice_0, pre_tau) if ctx["direct_pool"] else full_slice_0, trunc_0[1],
                 keys=None, cutoff=pre_tau, check_type="random_time_truncation",
                 reason="lookahead_truncation_mismatch", rtol=rtol, atol=atol,
             )
@@ -5982,6 +6176,8 @@ def _run_panel_truncation_checks(
             continue
         tau_idx = _ts_like_index(tau, full_panel.index) if not full_panel.empty else tau
         full_slice = full_panel.loc[full_panel.index <= tau_idx] if not full_panel.empty else full_panel
+        if ctx["direct_pool"]:
+            full_slice = _panel_prefix_columns(factor, full_slice, tau)
         if pit_enabled and _is_target_only_omission_wide(full_panel, full_slice, sub_out, tau):
             state["truncation"][_format_ts(tau)] = "missing_target"
             continue
@@ -6160,7 +6356,13 @@ def _run_panel_future_probe(
             and adj_full is not None and sub_len < min_rows and len(adj_full) >= min_rows and not full_panel.empty
         ):
             sub_out = full_panel.loc[full_panel.index <= _ts_like_index(pt, full_panel.index)]
+            if ctx["direct_pool"]:
+                sub_out = _panel_prefix_columns(factor, sub_out, pt)
         return _wide_panel_to_long(sub_out, key_name="date")
+
+    def _future_panel(mut: pd.DataFrame, pt: pd.Timestamp) -> pd.DataFrame:
+        out = _eval_panel_prefix(factor, mut, pt) if ctx["direct_pool"] else _eval_panel_wide_raw(factor, mut)
+        return _wide_panel_to_long(out, key_name="date")
 
     for idx_pt, probe_tau in enumerate(probe_taus):
         if state["reason"] is not None:
@@ -6169,7 +6371,7 @@ def _run_panel_future_probe(
         _run_future_factor_probe(
             probe_src_p, probe_sess_p.gt(_ts_like_series(probe_tau, probe_sess_p)), pit_factor_col, probe_tau,
             keys=["date", "instrument_id"],
-            eval_probe_fn=lambda mut, pt=probe_tau: (m := _wide_panel_to_long(_eval_panel_wide_raw(factor, mut), key_name="date")).loc[
+            eval_probe_fn=lambda mut, pt=probe_tau: (m := _future_panel(mut, pt)).loc[
                 m["date"].le(_ts_like_series(pt, m["date"]))
             ],
             base_slice_fn=lambda pt=probe_tau: _future_base_slice(pt),
@@ -6238,7 +6440,7 @@ def _eval_pit_panel_point(
     mask = sess_series.le(_ts_like_series(d, sess_series)).to_numpy(dtype=bool)
     pos = np.flatnonzero(mask)
     sub = _slice_last_sessions_raw(src_df.iloc[pos].copy(), sess_series.iloc[pos], pit_win)
-    out = _eval_panel_wide_raw(factor, pit_replay.apply_pit_with_as_of(factor._apply_pit_adjustment, sub, d))
+    out = _eval_panel_prefix(factor, sub, d, adjust=True)
     if src_df is raw:
         direct_pit_cache[d] = out
     return out
@@ -6792,8 +6994,11 @@ def _verify_panel_route_factor(
     if raw.empty:
         return _insufficient_observed_rejection()
     state["panel_has_pit_column"] = pit_factor_col in raw.columns
+    # Declarative rebalance executes on separate period inputs. Its own replay
+    # below checks the actual sections and must retain its original RNG sequence.
     ctx = _prepare_panel_verification_context(
-        factor, raw, target=window.target, n_truncations=n_truncations, rng=rng, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col,
+        factor, raw, declarative_rebalance=rebal_spec is not None,
+        target=window.target, n_truncations=n_truncations, rng=rng, pit_enabled=pit_enabled, pit_factor_col=pit_factor_col,
     )
     if len(ctx["cutoffs"]) < _MIN_OBSERVED_CUTOFFS:
         return _insufficient_observed_rejection()
