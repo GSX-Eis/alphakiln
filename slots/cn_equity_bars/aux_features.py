@@ -3,13 +3,16 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import date, datetime
+from decimal import Decimal
+from math import isfinite
 from pathlib import Path
 
 import duckdb
+import numpy as np
 import pandas as pd
 
 from utils.data_store import trusted_framework_db_read
-from utils.session_calendar import SessionCalendar
+from utils.session_calendar import CalendarCoverageError, SessionCalendar
 from utils.slots.datasets import DatasetClock, DatasetManifest, resolve_slot_dataset_manifest
 from utils.slots.pit_manifest import (
     align_pit_events_to_grid, compute_pit_available_at_utc, deduplicate_pit_revisions, restore_pit_report_history,
@@ -20,6 +23,37 @@ from .calendar import load_cn_equity_calendar
 from .native_schema import BAR_KEYS, MissingNativeFieldError, PROVIDER_KIND, TIMEZONE, table_date_coverage
 
 _RESERVED = frozenset({*BAR_KEYS, 'available_at_utc'})
+_INDEX_RESERVED = frozenset({*_RESERVED, 'index_id'})
+
+
+def _parse_utc_timestamps(series: pd.Series) -> pd.Series:
+    if isinstance(series.dtype, pd.DatetimeTZDtype):
+        if series.isna().any():
+            raise ValueError('grid timestamp_utc contains missing values')
+        return series.dt.tz_convert('UTC').astype('datetime64[ns, UTC]')
+    if pd.api.types.is_datetime64_any_dtype(series.dtype):
+        raise ValueError('grid timestamp_utc must be timezone-aware UTC')
+    parsed: list[pd.Timestamp] = []
+    for val in series:
+        if pd.isna(val):
+            raise ValueError('grid timestamp_utc contains missing values')
+        ts = pd.Timestamp(val)
+        if pd.isna(ts) or ts.tzinfo is None:
+            raise ValueError('grid timestamp_utc must be timezone-aware UTC')
+        parsed.append(ts.tz_convert('UTC'))
+    return pd.Series(parsed, index=series.index, dtype='datetime64[ns, UTC]')
+
+
+def _has_null_or_non_finite(series: pd.Series) -> bool:
+    if series.isna().any():
+        return True
+    if pd.api.types.is_bool_dtype(series.dtype):
+        return False
+    if pd.api.types.is_numeric_dtype(series.dtype):
+        return not bool(np.isfinite(series.to_numpy(dtype=float)).all())
+    if series.dtype == object:
+        return any(isinstance(v, (float, np.floating, Decimal)) and not isfinite(v) for v in series)
+    return False
 
 
 def _parse_feature(feature: str) -> tuple[str, str]:
@@ -45,16 +79,17 @@ class CnEquityAuxFeatures:
         self._aux_specs = validate_manifest_aux_schema(self.manifest, expected_slot_id=PROVIDER_KIND)
         self._wide_calendar: SessionCalendar | None = None
 
+    def _ensure_wide_calendar(self) -> SessionCalendar:
+        if self._wide_calendar is None:
+            c_lo, c_hi = table_date_coverage(self.connection, 'ref_trading_calendar', field='trade_date')
+            self._wide_calendar = load_cn_equity_calendar(self.connection, start=c_lo, end=c_hi, calendar_id=self.calendar.calendar_id)
+        return self._wide_calendar
+
     def _session_close_map(self, obs_days: pd.Series) -> dict[str, pd.Timestamp]:
         lo, hi = obs_days.min(), obs_days.max()
         if pd.isna(lo) or pd.isna(hi):
             return {}
-        cal = self.calendar
-        if lo < cal.start or hi > cal.end:
-            if self._wide_calendar is None:
-                c_lo, c_hi = table_date_coverage(self.connection, 'ref_trading_calendar', field='trade_date')
-                self._wide_calendar = load_cn_equity_calendar(self.connection, start=c_lo, end=c_hi, calendar_id=cal.calendar_id)
-            cal = self._wide_calendar
+        cal = self._ensure_wide_calendar() if (lo < self.calendar.start or hi > self.calendar.end) else self.calendar
         lo_c, hi_c = max(lo, cal.start), min(hi, cal.end)
         if lo_c > hi_c:
             return {}
@@ -182,6 +217,131 @@ class CnEquityAuxFeatures:
             res = res.loc[res['report_date'] <= pd.Timestamp(report_date_end)]
         sort_rev = [c.removeprefix('_rev_') for c in rev_cols if c.removeprefix('_rev_') in keep]
         return res[keep].sort_values(['instrument_id', 'report_date', 'available_at_utc', *sort_rev], kind='mergesort', ignore_index=True)
+
+    @trusted_framework_db_read()
+    def read_index_bars(self, grid: pd.DataFrame, *, index_id: str, fields: Sequence[str] = ('close',)) -> pd.DataFrame:
+        """Read ``index_bars_1d`` for an explicit ``index_id`` and align by ``session_close`` onto ``grid``."""
+        if not isinstance(index_id, str) or not index_id or index_id != index_id.strip() or '\x00' in index_id:
+            raise ValueError(f'Invalid index_id: {index_id!r}')
+        if isinstance(fields, (str, bytes)) or not isinstance(fields, Sequence):
+            raise ValueError('fields must be a non-empty sequence of SQL identifiers')
+        req: list[str] = []
+        for field in fields:
+            validate_sql_identifier(field, field_name='index bar field')
+            if field in _INDEX_RESERVED:
+                raise ValueError(f'Reserved index bar field: {field!r}')
+            if field not in req:
+                req.append(field)
+        if not req:
+            raise ValueError('fields must be a non-empty sequence of SQL identifiers')
+        if not isinstance(grid, pd.DataFrame) or not {'timestamp_utc', 'session_id'}.issubset(grid.columns):
+            raise ValueError('grid must be a DataFrame containing timestamp_utc and session_id')
+
+        clock: DatasetClock | None = None
+        for field in req:
+            try:
+                resolved = self.manifest.resolve_clock('index_bars_1d', field)
+            except ValueError as exc:
+                raise MissingNativeFieldError(field, table='index_bars_1d', reason='unregistered_index_table') from exc
+            if resolved.kind != 'session_close':
+                raise ValueError(f"index_bars_1d.{field} requires session_close clock, got {resolved.kind!r}")
+            if clock is not None and (resolved.columns != clock.columns or resolved.instrument != clock.instrument):
+                raise ValueError(f'Inconsistent clock specification for index_bars_1d.{field}')
+            clock = resolved
+        assert clock is not None
+
+        cols = dict(self.connection.execute(
+            "SELECT column_name, data_type FROM information_schema.columns WHERE table_schema='main' AND table_name='index_bars_1d' ORDER BY ordinal_position"
+        ).fetchall())
+        if not cols:
+            raise MissingNativeFieldError(req[0], table='index_bars_1d', reason='table_missing')
+        key_col, clock_col = next((c for c in clock.instrument if c in cols), None), clock.columns[0]
+        missing = [c for c in req if c not in cols]
+        if key_col is None or clock_col not in cols or missing:
+            miss = missing[0] if missing else (clock_col if clock_col not in cols else (clock.instrument[0] if clock.instrument else 'index_id'))
+            raise MissingNativeFieldError(miss, table='index_bars_1d', reason='columns_missing')
+        key_ident = validate_sql_identifier(key_col, field_name='index key column')
+        clock_ident = validate_sql_identifier(clock_col, field_name='index clock column')
+
+        if grid.empty:
+            return pd.DataFrame({
+                'index_id': pd.Series(dtype=object), 'timestamp_utc': pd.DatetimeIndex([], tz='UTC'),
+                'session_id': pd.Series(dtype=object), 'available_at_utc': pd.DatetimeIndex([], tz='UTC'),
+                **{f: pd.Series(dtype=float) for f in req},
+            })
+
+        ts_utc = _parse_utc_timestamps(grid['timestamp_utc'])
+        if grid['session_id'].isna().any():
+            raise ValueError('grid session_id contains missing values')
+        sess_days = pd.to_datetime(grid['session_id'], format='%Y-%m-%d', errors='raise').dt.normalize()
+        base = pd.DataFrame({'timestamp_utc': ts_utc, 'session_id': sess_days.dt.strftime('%Y-%m-%d')}).drop_duplicates(
+            subset=['timestamp_utc', 'session_id'],
+        ).sort_values(['timestamp_utc', 'session_id'], kind='mergesort', ignore_index=True)
+
+        base_days = pd.to_datetime(base['session_id'], format='%Y-%m-%d')
+        min_day, max_day = base_days.min(), base_days.max()
+        cal = self._ensure_wide_calendar() if (min_day < self.calendar.start or max_day > self.calendar.end) else self.calendar
+        sess_close_utc = pd.to_datetime(base['session_id'].map(self._session_close_map(base_days)), utc=True).astype('datetime64[ns, UTC]')
+        if sess_close_utc.isna().any():
+            raise MissingNativeFieldError(req[0], table='index_bars_1d', reason=f"non_trading_session:{base.loc[sess_close_utc.isna(), 'session_id'].iloc[0]}")
+
+        is_intraday = base['timestamp_utc'].lt(sess_close_utc)
+        expected_sids, expected_avail = base['session_id'].copy(), sess_close_utc.copy()
+        if is_intraday.any():
+            prev_sid_map: dict[str, str] = {}
+            for sid in sorted(base.loc[is_intraday, 'session_id'].unique().tolist()):
+                try:
+                    prev_day = cal.previous_sessions(sid, 1)[0]
+                except CalendarCoverageError as exc:
+                    if cal is not self.calendar:
+                        raise MissingNativeFieldError(req[0], table='index_bars_1d', reason=f'missing_prior_session:{sid}') from exc
+                    cal = self._ensure_wide_calendar()
+                    try:
+                        prev_day = cal.previous_sessions(sid, 1)[0]
+                    except CalendarCoverageError as wide_exc:
+                        raise MissingNativeFieldError(req[0], table='index_bars_1d', reason=f'missing_prior_session:{sid}') from wide_exc
+                prev_sid_map[sid] = prev_day.strftime('%Y-%m-%d')
+            prev_close_map = self._session_close_map(pd.Series([pd.Timestamp(s) for s in prev_sid_map.values()]))
+            mapped_prev = base.loc[is_intraday, 'session_id'].map(prev_sid_map)
+            expected_sids.loc[is_intraday] = mapped_prev
+            expected_avail.loc[is_intraday] = pd.to_datetime(mapped_prev.map(prev_close_map), utc=True).astype('datetime64[ns, UTC]')
+            if expected_avail.isna().any():
+                raise MissingNativeFieldError(req[0], table='index_bars_1d', reason=f'missing_prior_session:{expected_sids.loc[expected_avail.isna()].iloc[0]}')
+
+        cutoff_utc = base['timestamp_utc'].max()
+        expected_dates = sorted({pd.Timestamp(s).date() for s in expected_sids})
+        aliases = {f'_f{i}': f for i, f in enumerate(req)}
+        sel = [f'CAST({clock_ident} AS DATE) AS _clock_val', *(f'{validate_sql_identifier(src, field_name="index bar field")} AS {a}' for a, src in aliases.items())]
+        rows = self.connection.execute(
+            f'SELECT {", ".join(sel)} FROM main.index_bars_1d WHERE {key_ident} = ? AND CAST({clock_ident} AS DATE) IN (SELECT unnest(?))',
+            [index_id, expected_dates],
+        ).fetchdf()
+        if rows.empty:
+            raise MissingNativeFieldError(req[0], table='index_bars_1d', reason=f'missing_index_coverage:{index_id}')
+
+        obs_days = pd.to_datetime(rows['_clock_val']).dt.normalize()
+        rows['available_at_utc'] = pd.to_datetime(obs_days.dt.strftime('%Y-%m-%d').map(self._session_close_map(obs_days)), utc=True).astype('datetime64[ns, UTC]')
+        rows = rows.loc[rows['available_at_utc'].notna() & rows['available_at_utc'].le(cutoff_utc)].reset_index(drop=True)
+        if rows.empty:
+            raise MissingNativeFieldError(req[0], table='index_bars_1d', reason=f'missing_index_coverage:{index_id}')
+
+        deduped = deduplicate_pit_revisions(
+            rows[['available_at_utc', *aliases]].assign(index_id=index_id),
+            key_columns=('index_id', 'available_at_utc'),
+            available_col='available_at_utc',
+        )
+        aligned = pd.merge_asof(
+            base.assign(index_id=index_id),
+            deduped[['available_at_utc', *aliases]].sort_values('available_at_utc', kind='mergesort'),
+            left_on='timestamp_utc', right_on='available_at_utc', direction='backward', allow_exact_matches=True,
+        )
+        mismatch = aligned['available_at_utc'].isna() | aligned['available_at_utc'].ne(expected_avail)
+        if mismatch.any():
+            raise MissingNativeFieldError(req[0], table='index_bars_1d', reason=f'missing_index_observation:{index_id}:{expected_sids.loc[mismatch].iloc[0]}')
+        for alias, field in aliases.items():
+            if _has_null_or_non_finite(aligned[alias]):
+                raise MissingNativeFieldError(field, table='index_bars_1d', reason=f'non_finite_or_null:{index_id}')
+        return aligned.rename(columns=aliases)[['index_id', 'timestamp_utc', 'session_id', 'available_at_utc', *req]]
 
 
 __all__ = ['CnEquityAuxFeatures']

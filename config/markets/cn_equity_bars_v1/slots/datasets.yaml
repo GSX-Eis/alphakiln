@@ -114,3 +114,17 @@ datasets:
     status: active
     aux_read: true
     notes: Tier 1 daily ST status metadata (open-visible on trade_date).
+
+  index_bars_1d:
+    table: index_bars_1d
+    role: input
+    clock:
+      kind: session_close
+      columns: [trade_date]
+      instrument: [instrument_id, index_code]
+    natural_key: [instrument_id, trade_date]
+    source: cn_equity_bars
+    access_class: input
+    status: active
+    aux_read: false
+    notes: Daily index bars visible at session close (read via read_index_bars with explicit index_id, never joined by stock instrument_id).
