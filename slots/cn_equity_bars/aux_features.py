@@ -32,6 +32,10 @@ _STATEMENT_FILTER_TABLES: frozenset[tuple[str, str]] = frozenset({
     ('main', 'fundamental_balance_events'),
     ('main', 'fundamental_cashflow_events'),
 })
+_PIT_FINANCIAL_REPORT_TABLES: frozenset[tuple[str, str]] = frozenset({
+    *_STATEMENT_FILTER_TABLES,
+    ('main', 'fundamental_indicator_events'),
+})
 _DEFAULT_STATEMENT_SCOPE = 'consolidated'
 _DEFAULT_REPORT_TYPE = 0
 
@@ -269,7 +273,8 @@ class CnEquityAuxFeatures:
                 merged = base.merge(ev[['instrument_id', '_eff_day', 'available_at_utc', *aliases]], left_on=['instrument_id', 'session_id'], right_on=['instrument_id', '_eff_day'], how='left', validate='many_to_one')
                 part = merged.loc[merged['available_at_utc'].notna(), [*BAR_KEYS, 'available_at_utc', *aliases]].rename(columns={f'_f{i}': out for i, out in enumerate(fmap)})
             else:
-                events = _apply_report_period_visibility(events, cutoff_utc=cutoff)
+                if validate_qualified_table(table) in _PIT_FINANCIAL_REPORT_TABLES:
+                    events = _apply_report_period_visibility(events, cutoff_utc=cutoff)
                 part = align_pit_events_to_grid(base, events, value_columns=list(aliases), revision_columns=rev_cols).rename(columns={f'_f{i}': out for i, out in enumerate(fmap)})
             parts.append(part)
         if len(parts) == 1:

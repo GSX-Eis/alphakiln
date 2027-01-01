@@ -6545,3 +6545,25 @@ def test_nere3856_r1_aux_report_period_per_bar_visibility_and_tie_break(
         with pytest.raises(ValueError, match="Ambiguous PIT revision"):
             reader.read_aux_features(multi_grid, features=[feature])
 
+
+def test_dividend_aux_keeps_a_disclosed_row_without_report_date(base_calendar) -> None:
+    """NERE-3856 Gate 1 R2 P1: non-financial aux events (e.g. corp.corporate_dividend_events) keep NULL report_date rows."""
+    from slots.cn_equity_bars.aux_features import CnEquityAuxFeatures
+
+    with duckdb.connect(config={"threads": 1}) as conn:
+        conn.execute("CREATE SCHEMA corp")
+        conn.execute(
+            "CREATE TABLE corp.corporate_dividend_events "
+            "(instrument_id VARCHAR, pub_date DATE, report_date DATE, cash_dividend_per_10 DOUBLE)"
+        )
+        conn.execute(
+            "INSERT INTO corp.corporate_dividend_events "
+            "VALUES ('A', DATE '2026-01-08', NULL, 1.25)"
+        )
+        grid = base_calendar.bar_grid("1d", "2026-01-09", "2026-01-09")
+        grid = grid.assign(instrument_id="A")
+        feature = "corp.corporate_dividend_events.cash_dividend_per_10"
+        reader = CnEquityAuxFeatures(conn, base_calendar)
+        result = reader.read_aux_features(grid, features=[feature])
+        assert result[feature].tolist() == pytest.approx([1.25])
+
