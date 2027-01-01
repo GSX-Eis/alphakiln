@@ -512,6 +512,8 @@ class SharedPortfolioPolicy:
             score_series=score_series,
         )
 
+        all_equal_weight = bool(getattr(runner, "all_equal_weight", False))
+        effective_allow_short = bool(runner.allow_short and not all_equal_weight)
         held_set = set(account.held_instruments())
         if runner.enable_tday_filter:
             ranked_names = ranked.index.tolist()
@@ -526,7 +528,7 @@ class SharedPortfolioPolicy:
                         date_str, ranked_names, side="sell", require_non_st=True
                     )
                 )
-                if runner.allow_short
+                if effective_allow_short
                 else set()
             )
             held_eligible = set(
@@ -558,17 +560,17 @@ class SharedPortfolioPolicy:
             )
 
         strategy_weight_map: Optional[Dict[Any, float]] = None
-        if runner._strategy_plugin is not None:
+        if all_equal_weight:
+            top_k_stocks = ranked.index.tolist()
+            effective_top_k = len(top_k_stocks)
+        elif runner._strategy_plugin is not None:
             strategy_weight_map = runner._strategy_plugin(ranked, effective_top_k)
             top_k_stocks = list(strategy_weight_map)
-        elif runner.allow_short:
+        elif effective_allow_short:
             strategy_weight_map = compute_long_short_target_weights(
                 ranked, effective_top_k
             )
             top_k_stocks = list(strategy_weight_map)
-        elif runner.all_equal_weight:
-            top_k_stocks = ranked.index.tolist()
-            effective_top_k = len(top_k_stocks)
         elif runner.overlay_active:
             top_k_stocks = runner._select_with_overlays(
                 ranked, effective_top_k, held_set
@@ -612,8 +614,8 @@ class SharedPortfolioPolicy:
         if exposure_by_date:
             exposure = float(exposure_by_date.get(date_normalized, 1.0))
 
-        # Branch 1: allow_short and not overlay_active
-        if runner.allow_short and not runner.overlay_active:
+        # Branch 1: allow_short and not overlay_active (all_equal_weight stays long-only)
+        if effective_allow_short and not runner.overlay_active:
             target_map = strategy_weight_map or {}
             target_set = set(target_map)
             order_names = sorted(held_set | target_set)
@@ -735,8 +737,8 @@ class SharedPortfolioPolicy:
                 order_fees=order_fees,
             )
 
-        # Branch 2: overlay_active
-        if runner.overlay_active:
+        # Branch 2: overlay_active (all_equal_weight routes to pure long-only equal weight)
+        if runner.overlay_active and not all_equal_weight:
             target_set = set(top_k_stocks)
             nav = account.nav()
             prev_weight_map = account.prev_weight_map()
@@ -768,14 +770,9 @@ class SharedPortfolioPolicy:
                 else:
                     weight_map = runner._blend_partial_rebalance(weight_map, blend_prev)
                 if max_weight_cfg is not None and weight_map:
-                    if all(float(w) >= 0.0 for w in weight_map.values()):
-                        weight_map = runner._apply_max_weight_cap(
-                            weight_map, max_weight_cfg
-                        )
-                    else:
-                        weight_map = apply_magnitude_caps(
-                            weight_map, {s: max_weight_cfg for s in weight_map}
-                        )
+                    weight_map = runner._apply_max_weight_cap(
+                        weight_map, max_weight_cfg
+                    )
                 target_set = set(weight_map)
             liq_as_of_str = prev_date_str
             base_capital = account.base_capital(exposure)
@@ -853,7 +850,7 @@ class SharedPortfolioPolicy:
                     )
                     if account.execution_price(stock) is not None
                 }
-                if runner.allow_short
+                if effective_allow_short
                 else sellable
             )
 
@@ -994,7 +991,7 @@ class SharedPortfolioPolicy:
                 if stock_name in notional_caps:
                     cap = notional_caps[stock_name]
                     target_val = min(max(-cap, target_val), cap)
-                if not runner.allow_short and target_val < 0.0:
+                if not effective_allow_short and target_val < 0.0:
                     target_val = 0.0
                 if not math.isfinite(target_val) or abs(target_val) <= 1e-12:
                     return None

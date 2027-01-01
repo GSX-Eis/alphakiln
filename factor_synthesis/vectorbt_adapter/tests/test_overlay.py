@@ -377,6 +377,67 @@ class TestWeighting:
             if w == 0.0:
                 assert got_mag[s] == 0.0
 
+    @pytest.mark.parametrize(
+        ("weights", "max_weight", "expected"),
+        [
+            (
+                {"A": 0.7, "B": -0.7, "C": 0.3, "D": -0.3},
+                0.5,
+                {"A": 0.5, "B": -0.5, "C": 0.5, "D": -0.5},
+            ),
+            (
+                {"A": -0.8, "B": -0.8},
+                0.5,
+                {"A": -0.5, "B": -0.5},
+            ),
+            (
+                {"L1": 0.7, "L2": 0.2, "Z": 0.0, "S1": -0.7, "S2": -0.2},
+                0.5,
+                {"L1": 0.5, "L2": 0.4, "Z": 0.0, "S1": -0.5, "S2": -0.4},
+            ),
+        ],
+        ids=["balanced_ls", "short_exhausted_cash", "signed_zero_isolated"],
+    )
+    def test_apply_max_weight_cap_signed_symmetry_and_cash_retention(
+        self, weights: dict[str, float], max_weight: float, expected: dict[str, float]
+    ):
+        """NERE-3883 (I6): apply_max_weight_cap delegates to apply_magnitude_caps for symmetric signed capping."""
+        got = apply_max_weight_cap(weights, max_weight)
+        ref = apply_magnitude_caps(weights, dict.fromkeys(weights, max_weight))
+        assert got == pytest.approx(expected, abs=1e-12)
+        assert got == pytest.approx(ref, abs=1e-12)
+        assert max(abs(v) for v in got.values()) <= max_weight + 1e-12
+
+    @pytest.mark.parametrize("case_idx", range(20))
+    def test_apply_max_weight_cap_signed_differential_matches_magnitude_caps(
+        self, case_idx: int
+    ):
+        """NERE-3883 (I6): 20 random signed portfolios match apply_magnitude_caps with same-sign conservation."""
+        rng = np.random.default_rng(3883 + case_idx)
+        n = int(rng.integers(2, 10))
+        names = [f"S{i}" for i in range(n)]
+        signs = rng.choice([-1.0, 0.0, 1.0], size=n, p=[0.4, 0.2, 0.4])
+        if not np.any(signs < 0):
+            signs[0] = -1.0
+        raw = rng.uniform(0.05, 1.0, size=n) * signs
+        gross = float(np.abs(raw).sum())
+        if gross > 0:
+            raw = raw / gross * float(rng.uniform(0.8, 2.0))
+        weights = dict(zip(names, raw.tolist()))
+        max_weight = float(rng.uniform(0.08, 0.60))
+
+        got = apply_max_weight_cap(weights, max_weight)
+        ref = apply_magnitude_caps(weights, dict.fromkeys(names, max_weight))
+        assert got == pytest.approx(ref, abs=1e-12)
+        assert all(abs(v) <= max_weight + 1e-12 for v in got.values())
+        for s, w in weights.items():
+            if w == 0.0:
+                assert got[s] == 0.0
+            else:
+                assert math.copysign(1.0, got[s]) == math.copysign(1.0, w)
+        assert sum(v for v in got.values() if v > 0) <= sum(v for v in weights.values() if v > 0) + 1e-11
+        assert sum(-v for v in got.values() if v < 0) <= sum(-v for v in weights.values() if v < 0) + 1e-11
+
     @pytest.mark.parametrize("sign", [1, -1])
     @pytest.mark.parametrize("total,tol", [(1.0, 1e-12), (100_000.0, 1e-9)])
     def test_apply_magnitude_caps_tiny_nonzero_weight(self, sign, total, tol):

@@ -265,7 +265,7 @@ def compute_turnover_metrics(
             metrics["max_holding_count"] = (
                 int(daily_count.max()) if len(daily_count) else 0
             )
-            if runner.top_k is not None:
+            if runner.top_k is not None and not getattr(runner, "all_equal_weight", False):
                 cap = max(0, int(runner.top_k) * (2 if runner.allow_short else 1))
                 violations = daily_count[daily_count > cap]
                 metrics["holding_count_violation_days"] = int(len(violations))

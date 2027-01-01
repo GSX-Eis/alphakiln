@@ -1,3 +1,4 @@
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -194,3 +195,160 @@ def test_fixed_benchmark_cache_key_ignores_pool_member_order(tmp_path):
         dynamic_pools={"2023-01-04": ["A", "B"]}, **common
     )
     assert first == second
+
+
+def _make_six_rising_panel(n_days: int = 24) -> tuple[pd.DatetimeIndex, pd.DataFrame]:
+    """24 trading days x 6 rising stocks: A/B +10%, C/D +15%, E/F +25%."""
+    days = pd.bdate_range("2024-01-02", periods=n_days)
+    targets = {"A": 1.10, "B": 1.10, "C": 1.15, "D": 1.15, "E": 1.25, "F": 1.25}
+    cols = {}
+    for sym, end_mult in targets.items():
+        # Day 0..1 at 100.0 so entry at day 1 open captures the full move to day n_days-1.
+        path = np.ones(n_days, dtype=float) * 100.0
+        path[1:] = np.linspace(100.0, 100.0 * end_mult, n_days - 1)
+        cols[sym] = path
+    return days, pd.DataFrame(cols, index=days)
+
+
+@pytest.mark.parametrize(
+    "extra_top_k",
+    [
+        {"allow_short": True},
+        {
+            "allow_short": True,
+            "strict_max_actual_holdings": True,
+            "strategy_plugin": {"plugin_id": "rank_top_k_equal_weight_v1"},
+            "weighting": {"scheme": "signal", "max_weight": 0.25},
+            "banding": {"enabled": True, "buy_rank_pct": 0.2, "sell_rank_pct": 0.4},
+            "tranches": {"enabled": True, "n_tranches": 3},
+            "partial_rebalance": {"enabled": True, "trade_rate": 0.3, "min_weight": 0.0},
+            "liquidity_cap": {"enabled": True, "max_participation": 0.05},
+            "risk_overlay": {
+                "drawdown_control": {
+                    "enabled": True,
+                    "derisk_dd": -0.01,
+                    "derisk_exposure": 0.2,
+                }
+            },
+        },
+    ],
+    ids=["short_only_config", "short_plugin_strict_and_overlays"],
+)
+def test_all_equal_weight_benchmark_isolates_short_plugin_and_overlays(
+    monkeypatch, extra_top_k
+):
+    """NERE-3883 (I5/I6): _run_one(..., all_equal_weight=True) stays pure long-only full-pool EW."""
+    from utils.trading_calendar import TradingCalendar
+
+    days, prices = _make_six_rising_panel(24)
+    monkeypatch.setattr(
+        "utils.trading_calendar.load_trading_calendar",
+        lambda *a, **k: TradingCalendar(days, days[0], days[-1]),
+    )
+    scores = benchmark_suite.equal_score_panel(prices)
+    rebalance_dates = [days[1]]
+
+    pure_long_cfg = {
+        "top_k_strategy": {
+            "top_k": 2,
+            "allow_short": False,
+            "cost_rate": 0.003,
+            "slippage": 0.0,
+            "enable_tday_filter": False,
+        }
+    }
+    candidate_cfg = {
+        "top_k_strategy": {
+            **pure_long_cfg["top_k_strategy"],
+            **extra_top_k,
+        }
+    }
+
+    ref_res, ref_ret = benchmark_suite._run_one(
+        pure_long_cfg,
+        scores,
+        prices,
+        prices,
+        None,
+        {},
+        all_equal_weight=True,
+        rebalance_dates=rebalance_dates,
+    )
+    got_res, got_ret = benchmark_suite._run_one(
+        candidate_cfg,
+        scores,
+        prices,
+        prices,
+        None,
+        {},
+        all_equal_weight=True,
+        rebalance_dates=rebalance_dates,
+    )
+
+    assert "error" not in got_res, got_res
+    assert "error" not in ref_res, ref_res
+    assets = got_res["portfolio"].asset_value(group_by=False)
+    assert (assets.iloc[-1] > 0.0).all()
+    assert got_res["max_holding_count"] == 6
+    assert got_res["holding_count_violation_days"] == 0
+    assert got_res["holding_count_violation_dates"] == []
+    assert got_res["max_excess_holding_notional"] == 0.0
+    assert "overlay" not in got_res
+    assert got_res["execution_diagnostics"]["strict_max_actual_holdings"] is False
+    assert got_res["total_return"] == pytest.approx(ref_res["total_return"], abs=1e-12)
+    assert got_res["total_return"] > 0.15
+    pd.testing.assert_series_equal(got_ret, ref_ret, check_exact=False, atol=1e-12)
+
+
+def test_direct_runner_all_equal_weight_beats_allow_short_and_exempts_violations(
+    monkeypatch,
+):
+    """NERE-3883 (I5/I6): Direct runner with all_equal_weight=True + allow_short=True runs pure long-only EW."""
+    from factor_synthesis.vectorbt_adapter.backtest_runner import VectorBTBacktestRunner
+    from factor_synthesis.vectorbt_adapter.equity_runner.artifacts import compute_turnover_metrics
+    from utils.trading_calendar import TradingCalendar
+
+    days, prices = _make_six_rising_panel(24)
+    monkeypatch.setattr(
+        "utils.trading_calendar.load_trading_calendar",
+        lambda *a, **k: TradingCalendar(days, days[0], days[-1]),
+    )
+    scores = benchmark_suite.equal_score_panel(prices)
+    runner = VectorBTBacktestRunner(
+        {
+            "top_k_strategy": {
+                "top_k": 2,
+                "allow_short": True,
+                "all_equal_weight": True,
+                "score_source": "input_factor",
+                "cost_rate": 0.0,
+                "slippage": 0.0,
+                "enable_tday_filter": False,
+            }
+        }
+    )
+    try:
+        res = runner.run_backtest(
+            factor_df=scores,
+            price_df=prices,
+            open_df=prices,
+            dynamic_pools={},
+            rebalance_dates=[days[1]],
+        )
+    finally:
+        runner.close()
+
+    assert "error" not in res, res
+    assets = res["portfolio"].asset_value(group_by=False)
+    assert (assets.iloc[-1] > 0.0).all()
+    assert res["max_holding_count"] == 6
+    assert res["total_return"] == pytest.approx((0.10 + 0.10 + 0.15 + 0.15 + 0.25 + 0.25) / 6.0, rel=1e-6)
+    assert res["holding_count_violation_days"] == 0
+
+    # Non-EW mode on the exact same 6-stock portfolio with top_k=2 must still flag violations.
+    runner.all_equal_weight = False
+    runner.allow_short = False
+    non_ew_metrics = compute_turnover_metrics(runner, res["portfolio"], None)
+    assert non_ew_metrics["max_holding_count"] == 6
+    assert non_ew_metrics["holding_count_violation_days"] == len(days) - 1
+    assert non_ew_metrics["max_excess_holding_notional"] > 0.0
