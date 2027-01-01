@@ -6567,3 +6567,213 @@ def test_dividend_aux_keeps_a_disclosed_row_without_report_date(base_calendar) -
         result = reader.read_aux_features(grid, features=[feature])
         assert result[feature].tolist() == pytest.approx([1.25])
 
+
+# ---------------------------------------------------------------------------
+# NERE-3876 (NERE-3850·G2Fix1): Gate 2 B1-B4 fixes in aux_features
+# ---------------------------------------------------------------------------
+def test_nere3876_b1_codex_early_disclosure_revision_order_parity(base_calendar) -> None:
+    """NERE-3876 B1 (Codex): report-period floor preserves original disclosure ordering across aux and events readers."""
+    from slots.cn_equity_bars.aux_features import CnEquityAuxFeatures
+
+    table = "fundamental_income_events"
+    with duckdb.connect(config={"threads": 1}) as conn:
+        conn.execute(
+            f"CREATE TABLE {table} ("
+            "instrument_id VARCHAR, report_date DATE, pub_date DATE, announced_at_utc TIMESTAMPTZ, v DOUBLE)"
+        )
+        conn.execute(
+            f"INSERT INTO {table} VALUES "
+            "('A', '2026-01-12', '2026-01-08', '2026-01-09 03:00:00+00', 11), "
+            "('A', '2026-01-12', '2026-01-09', '2026-01-09 01:00:00+00', 22)"
+        )
+        reader = CnEquityAuxFeatures(conn, base_calendar)
+        grid = base_calendar.bar_grid("1d", "2026-01-12", "2026-01-12").assign(instrument_id="A")
+        events_out = reader.read_pit_financial_events(table, ["A"], ["v"], as_of_utc=grid.timestamp_utc.max())
+        aux_out = reader.read_aux_features(grid, features=[f"{table}.v"])
+        assert events_out["v"].tolist() == pytest.approx([11.0])
+        assert aux_out[f"{table}.v"].tolist() == pytest.approx([11.0])
+
+        # Newer report_date still wins over older report_date when both become visible at the same instant.
+        conn.execute(
+            f"INSERT INTO {table} VALUES "
+            "('A', '2025-12-31', '2026-01-11', NULL, 5.0)"
+        )
+        assert reader.read_aux_features(grid, features=[f"{table}.v"])[f"{table}.v"].tolist() == pytest.approx([11.0])
+
+        # Identical revision key with conflicting value still raises ValueError.
+        conn.execute(
+            f"INSERT INTO {table} VALUES "
+            "('A', '2026-01-12', '2026-01-08', '2026-01-09 03:00:00+00', 99)"
+        )
+        with pytest.raises(ValueError, match="Ambiguous PIT revision"):
+            reader.read_aux_features(grid, features=[f"{table}.v"])
+
+
+def test_nere3876_b1_opus_indicator_null_vs_precise_early_disclosure_parity(base_calendar) -> None:
+    """NERE-3876 B1 (Opus): indicator early disclosure NULL announced_at_utc (next-day 00:00) beats earlier precise timestamp."""
+    from factors._shared.fundamental_ttm import scan
+    from slots.cn_equity_bars.aux_features import CnEquityAuxFeatures
+
+    table = "fundamental_indicator_events"
+    cutoff = pd.Timestamp("2026-01-05T07:00:00Z")
+    grid = pd.DataFrame({"instrument_id": ["SYN"], "timestamp_utc": [cutoff], "session_id": ["2026-01-05"]})
+    with duckdb.connect(config={"threads": 1}) as conn:
+        conn.execute(
+            f"CREATE TABLE {table} ("
+            "instrument_id VARCHAR, stat_date DATE, pub_date DATE, announced_at_utc TIMESTAMPTZ, roe DOUBLE)"
+        )
+        conn.execute(
+            f"INSERT INTO {table} VALUES "
+            "('SYN', '2026-01-05', '2026-01-02', '2026-01-02T07:00:00Z', 100), "
+            "('SYN', '2026-01-05', '2026-01-02', NULL, 120)"
+        )
+        reader = CnEquityAuxFeatures(conn, base_calendar)
+        history = reader.read_pit_financial_events(table, ["SYN"], ["roe"], as_of_utc=cutoff, deduplicate=False)
+        feature = f"{table}.roe"
+        assert scan(history, [cutoff], "roe", "cumulative").tolist() == pytest.approx([120.0])
+        assert reader.read_aux_features(grid, features=[feature])[feature].tolist() == pytest.approx([120.0])
+
+
+@pytest.mark.parametrize(
+    ("table", "field"),
+    [
+        ("fundamental_income_events", "net_profit"),
+        ("fundamental_balance_events", "total_assets"),
+        ("fundamental_cashflow_events", "operating_cashflow"),
+    ],
+)
+def test_nere3876_b2_statement_tables_stat_date_only_rejected_in_aux(
+    base_calendar, table: str, field: str,
+) -> None:
+    """NERE-3876 B2: income/balance/cashflow tables with stat_date but missing report_date fail closed in read_aux_features."""
+    from slots.cn_equity_bars.aux_features import CnEquityAuxFeatures
+
+    with duckdb.connect(config={"threads": 1}) as conn:
+        conn.execute(
+            f"CREATE TABLE main.{table} (instrument_id VARCHAR, stat_date DATE, pub_date DATE, {field} DOUBLE)"
+        )
+        conn.execute(f"INSERT INTO main.{table} VALUES ('A', DATE '2025-12-31', DATE '2026-01-08', 99.0)")
+        reader = CnEquityAuxFeatures(conn, base_calendar)
+        grid = base_calendar.bar_grid("1d", "2026-01-12", "2026-01-12").assign(instrument_id="A")
+        with pytest.raises(MissingNativeFieldError) as exc_info:
+            reader.read_aux_features(grid, features=[f"{table}.{field}"])
+        assert exc_info.value.table == table
+        assert exc_info.value.field == "report_date"
+        assert exc_info.value.reason == "columns_missing"
+
+
+@pytest.mark.parametrize("deduplicate", [True, False])
+def test_nere3876_b3_sql_pushdown_preserves_i1_bigint_dtype(base_calendar, deduplicate: bool) -> None:
+    """NERE-3876 B3 (Codex B3 + Gemini NB1 · I1): future report_date or future announced_at_utc NULL never alters BIGINT dtype."""
+    from slots.cn_equity_bars.aux_features import CnEquityAuxFeatures
+
+    cutoff = pd.Timestamp("2026-01-12T07:00:00Z")
+    grid = base_calendar.bar_grid("1d", "2026-01-12", "2026-01-12").assign(instrument_id="A")
+
+    # Part 1: fundamental_indicator_events with DATE stat_date and future report period NULL.
+    with duckdb.connect(config={"threads": 1}) as conn:
+        conn.execute(
+            "CREATE TABLE fundamental_indicator_events (instrument_id VARCHAR, stat_date DATE, pub_date DATE, v BIGINT)"
+        )
+        conn.execute("INSERT INTO fundamental_indicator_events VALUES ('A', DATE '2025-12-31', DATE '2026-01-09', 100)")
+        reader = CnEquityAuxFeatures(conn, base_calendar)
+        before_ev = reader.read_pit_financial_events(
+            "fundamental_indicator_events", ["A"], ["v"], as_of_utc=cutoff, deduplicate=deduplicate,
+        )
+        before_aux = reader.read_aux_features(grid, features=["fundamental_indicator_events.v"])
+        assert before_ev["v"].dtype == np.dtype("int64")
+        assert before_aux["fundamental_indicator_events.v"].dtype == np.dtype("int64")
+
+        conn.execute("INSERT INTO fundamental_indicator_events VALUES ('A', DATE '2026-03-31', DATE '2026-01-08', NULL)")
+        after_ev = reader.read_pit_financial_events(
+            "fundamental_indicator_events", ["A"], ["v"], as_of_utc=cutoff, deduplicate=deduplicate,
+        )
+        after_aux = reader.read_aux_features(grid, features=["fundamental_indicator_events.v"])
+        pd.testing.assert_frame_equal(before_ev, after_ev)
+        pd.testing.assert_frame_equal(before_aux, after_aux)
+
+    # Part 2: fundamental_income_events with TIMESTAMPTZ announced_at_utc, precise-timestamp priority, and future NULLs.
+    with duckdb.connect(config={"threads": 1}) as conn:
+        conn.execute(
+            "CREATE TABLE fundamental_income_events ("
+            "instrument_id VARCHAR, report_date DATE, pub_date DATE, announced_at_utc TIMESTAMPTZ, v BIGINT)"
+        )
+        conn.execute(
+            "INSERT INTO fundamental_income_events VALUES "
+            "('A', DATE '2025-09-30', DATE '2026-01-09', NULL, 100), "
+            "('A', DATE '2025-12-31', DATE '2026-01-12', '2026-01-12 01:00:00+00', 200)"
+        )
+        reader = CnEquityAuxFeatures(conn, base_calendar)
+        before_ev = reader.read_pit_financial_events(
+            "fundamental_income_events", ["A"], ["v"], as_of_utc=cutoff, deduplicate=deduplicate,
+        )
+        before_aux = reader.read_aux_features(grid, features=["fundamental_income_events.v"])
+        assert before_ev["v"].dtype == np.dtype("int64")
+        assert before_ev["v"].tolist() == [100, 200]
+        assert before_aux["fundamental_income_events.v"].dtype == np.dtype("int64")
+        assert before_aux["fundamental_income_events.v"].tolist() == [200]
+
+        conn.execute(
+            "INSERT INTO fundamental_income_events VALUES "
+            "('A', DATE '2025-12-31', DATE '2026-01-08', '2026-01-12 08:00:00+00', NULL), "
+            "('A', DATE '2025-12-31', DATE '2026-01-12', NULL, NULL), "
+            "('A', DATE '2026-03-31', DATE '2026-01-08', '2026-01-08 01:00:00+00', NULL)"
+        )
+        after_ev = reader.read_pit_financial_events(
+            "fundamental_income_events", ["A"], ["v"], as_of_utc=cutoff, deduplicate=deduplicate,
+        )
+        after_aux = reader.read_aux_features(grid, features=["fundamental_income_events.v"])
+        pd.testing.assert_frame_equal(before_ev, after_ev)
+        pd.testing.assert_frame_equal(before_aux, after_aux)
+
+
+@pytest.mark.parametrize(
+    ("field", "col_type", "bad_val"),
+    [
+        ("close", "VARCHAR", "NaN"),
+        ("close", "VARCHAR", "bad"),
+        ("close", "VARCHAR", "3000.0"),
+        ("close", "BOOLEAN", True),
+        ("open", "VARCHAR", "NaN"),
+        ("high", "VARCHAR", "inf"),
+        ("low", "VARCHAR", "bad"),
+        ("volume", "BOOLEAN", False),
+        ("money", "VARCHAR", "NaN"),
+    ],
+)
+def test_nere3876_b4_read_index_bars_rejects_non_numeric_ohlcvm(
+    base_calendar, field: str, col_type: str, bad_val: object,
+) -> None:
+    """NERE-3876 B4: core numeric index fields reject VARCHAR ('NaN'/'bad'/text) and BOOLEAN values."""
+    from slots.cn_equity_bars.aux_features import CnEquityAuxFeatures
+
+    grid = base_calendar.bar_grid("1d", "2026-01-12", "2026-01-12")
+    with duckdb.connect(config={"threads": 1}) as conn:
+        conn.execute(f"CREATE TABLE index_bars_1d (index_code VARCHAR, trade_date DATE, {field} {col_type})")
+        conn.execute("INSERT INTO index_bars_1d VALUES ('I', DATE '2026-01-12', ?)", [bad_val])
+        with pytest.raises(MissingNativeFieldError) as exc_info:
+            CnEquityAuxFeatures(conn, base_calendar).read_index_bars(grid, index_id="I", fields=(field,))
+        assert exc_info.value.table == "index_bars_1d"
+        assert exc_info.value.field == field
+        assert exc_info.value.reason == "non_finite_or_null:I"
+
+
+def test_nere3876_b4_read_index_bars_allows_text_metadata_with_numeric_close(base_calendar) -> None:
+    """NERE-3876 B4: valid numeric close + text metadata fields (source, data_version) pass cleanly."""
+    from slots.cn_equity_bars.aux_features import CnEquityAuxFeatures
+
+    grid = base_calendar.bar_grid("1d", "2026-01-12", "2026-01-12")
+    with duckdb.connect(config={"threads": 1}) as conn:
+        conn.execute(
+            "CREATE TABLE index_bars_1d ("
+            "index_code VARCHAR, trade_date DATE, close DECIMAL(18, 4), source VARCHAR, data_version VARCHAR)"
+        )
+        conn.execute("INSERT INTO index_bars_1d VALUES ('I', DATE '2026-01-12', 3010.2500, 'synthetic', 'v1')")
+        out = CnEquityAuxFeatures(conn, base_calendar).read_index_bars(
+            grid, index_id="I", fields=("close", "source", "data_version"),
+        )
+        assert float(out["close"].iloc[0]) == pytest.approx(3010.25)
+        assert out["source"].tolist() == ["synthetic"]
+        assert out["data_version"].tolist() == ["v1"]
+
+
