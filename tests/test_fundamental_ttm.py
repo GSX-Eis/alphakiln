@@ -644,6 +644,89 @@ def test_c6_same_cutoff_latest_nan_followed_by_older_period_and_multi_fallback(o
         assert got.to_list() == pytest.approx([60.0, 30.0, 12.0, 70.0, 90.0])
 
 
+@pytest.mark.parametrize('n_append', [16, 64])
+def test_c6_post_nan_rollback_ordered_appends_trigger_zero_heappush(
+    n_append: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NERE-3877 (Opus B2): ordered appends after single NaN rollback recovery must not call heapq.heappush."""
+    from unittest.mock import Mock
+
+    from factors._shared import fundamental_ttm as mod
+
+    quarter_ends = ((3, 31), (6, 30), (9, 30), (12, 31))
+    rows: list[tuple[object, ...]] = [
+        ('000001.XSHE', date(2005, 3, 31), _utc(2005, 4, 20, 16, 0), 'v1', 10.0),
+        ('000001.XSHE', date(2005, 6, 30), _utc(2005, 8, 20, 16, 0), 'v1', 20.0),
+        # Roll back latest period (2005-06-30) to NaN; next cutoff triggers heapify fallback.
+        ('000001.XSHE', date(2005, 6, 30), _utc(2005, 9, 1, 16, 0), 'v2', np.nan),
+    ]
+    cutoffs: list[pd.Timestamp] = [
+        _utc(2005, 4, 21, 7, 0),
+        _utc(2005, 8, 21, 7, 0),
+        _utc(2005, 9, 2, 7, 0),
+    ]
+    for step in range(n_append):
+        idx = step + 2  # starts at 2005-09-30
+        y_off, q = divmod(idx, 4)
+        m, d = quarter_ends[q]
+        rd = date(2005 + y_off, m, d)
+        avail = pd.Timestamp(rd, tz='UTC') + pd.Timedelta(days=20)
+        rows.append(('000001.XSHE', rd, avail, 'v1', float(30 + step)))
+        cutoffs.append(avail + pd.Timedelta(days=1))
+
+    events = pd.DataFrame(rows, columns=['instrument_id', 'report_date', 'available_at_utc', 'data_version', 'metric'])
+    push = Mock(wraps=mod.heapq.heappush)
+    heapify = Mock(wraps=mod.heapq.heapify)
+    monkeypatch.setattr(mod.heapq, 'heappush', push)
+    monkeypatch.setattr(mod.heapq, 'heapify', heapify)
+
+    got = _assert_matches_reference(events, cutoffs, value_col='metric', operation='cumulative')
+    assert heapify.call_count == 1
+    assert push.call_count == 0
+    assert got.iloc[:3].to_list() == pytest.approx([10.0, 20.0, 10.0])
+    assert got.iloc[3:].to_list() == pytest.approx([float(30 + step) for step in range(n_append)])
+
+
+@pytest.mark.parametrize('operation', _OPERATIONS)
+def test_c6_pending_heap_flushes_on_second_rollback_and_restored_pending_period(operation: str) -> None:
+    """NERE-3877: pending_heap flushes on a second rollback and cleanly re-tracks a previously discarded pending period."""
+    rows = [
+        # Phase 1: two valid periods, then rollback latest (Q2 2024) to NaN -> initializes max_heap.
+        ('000001.XSHE', date(2024, 3, 31), _utc(2024, 4, 25, 16, 0), 'v1', 10.0),
+        ('000001.XSHE', date(2024, 6, 30), _utc(2024, 8, 25, 16, 0), 'v1', 25.0),
+        ('000001.XSHE', date(2024, 6, 30), _utc(2024, 9, 10, 16, 0), 'v2', np.nan),
+        # Phase 2: append multiple newer periods (queued into pending_heap with 0 heappush).
+        ('000001.XSHE', date(2024, 9, 30), _utc(2024, 10, 25, 16, 0), 'v1', 45.0),
+        ('000001.XSHE', date(2024, 12, 31), _utc(2025, 4, 20, 16, 0), 'v1', 70.0),
+        ('000001.XSHE', date(2025, 3, 31), _utc(2025, 4, 28, 16, 0), 'v1', 12.0),
+        ('000001.XSHE', date(2025, 6, 30), _utc(2025, 8, 28, 16, 0), 'v1', 30.0),
+        # Phase 3: second rollback on latest (Q2 2025 -> NaN) flushes pending_heap & discards Q2 2025 from in_heap.
+        ('000001.XSHE', date(2025, 6, 30), _utc(2025, 9, 15, 16, 0), 'v2', np.nan),
+        # Phase 4: restore Q2 2025, append Q3 2025, then roll back Q3 2025 -> must fall back to restored Q2 2025 (35.0).
+        ('000001.XSHE', date(2025, 6, 30), _utc(2025, 10, 5, 16, 0), 'v3', 35.0),
+        ('000001.XSHE', date(2025, 9, 30), _utc(2025, 10, 28, 16, 0), 'v1', 60.0),
+        ('000001.XSHE', date(2025, 9, 30), _utc(2025, 11, 10, 16, 0), 'v2', np.nan),
+    ]
+    events = pd.DataFrame(rows, columns=['instrument_id', 'report_date', 'available_at_utc', 'data_version', 'net_profit'])
+    cutoffs = [
+        _utc(2024, 4, 26, 7, 0),
+        _utc(2024, 8, 26, 7, 0),
+        _utc(2024, 9, 11, 7, 0),
+        _utc(2024, 10, 26, 7, 0),
+        _utc(2025, 4, 21, 7, 0),
+        _utc(2025, 4, 29, 7, 0),
+        _utc(2025, 8, 29, 7, 0),
+        _utc(2025, 9, 16, 7, 0),
+        _utc(2025, 10, 6, 7, 0),
+        _utc(2025, 10, 29, 7, 0),
+        _utc(2025, 11, 11, 7, 0),
+    ]
+    got = _assert_matches_reference(events, cutoffs, value_col='net_profit', operation=operation)
+    if operation == 'cumulative':
+        assert got.to_list() == pytest.approx([10.0, 25.0, 10.0, 45.0, 70.0, 12.0, 30.0, 12.0, 35.0, 60.0, 35.0])
+
+
 # ---------------------------------------------------------------------------
 # Causal Gate Cache Fingerprinting Regression Guard (NERE-3867)
 # ---------------------------------------------------------------------------
