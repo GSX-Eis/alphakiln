@@ -169,7 +169,7 @@ def test_migrated_snapshot_matches_fresh_import(db, conn, split):
     load(fresh_db, paid, cancelled)
     with duckdb.connect(str(fresh_db), read_only=True) as fresh:
         snapshot = "SELECT bonus_amount_rmb, bonus_cancel_pub_date FROM dividend_events"
-        assert query(conn, snapshot) == query(fresh, snapshot) == [(1.0, None)]
+        assert query(conn, snapshot) == query(fresh, snapshot) == [(0.0, T2)]
         history = "SELECT * FROM dividend_events_history ORDER BY version_key"
         assert query(conn, history) == query(fresh, history)
         for day, amount in [(T1, 1.0), (T2 + timedelta(days=1), 0.0)]:
@@ -214,7 +214,7 @@ def test_cancellation_and_snapshot_order(db, monkeypatch):
     assert loader.main() == 0
     with duckdb.connect(str(db), read_only=True) as conn:
         assert query(conn, "SELECT source_record_id FROM dividend_events_history ORDER BY 1") == [(99,), (101,)]
-        assert query(conn, "SELECT bonus_amount_rmb, bonus_cancel_pub_date FROM dividend_events") == [(1.5, None)]
+        assert query(conn, "SELECT bonus_amount_rmb, bonus_cancel_pub_date FROM dividend_events") == [(0.0, T2)]
         assert read(conn, T1).frame.bonus_amount_rmb.tolist() == [1.5]
         assert read(conn, T2 + timedelta(days=1)).frame.bonus_amount_rmb.tolist() == [0.0]
 
@@ -2141,8 +2141,199 @@ def test_dividend_replay_preserves_announcement_prefix(db, conn):
     for batch in [(cancelled,), (cancelled, paid)]:
         load(db, *batch)
         assert query(conn, "SELECT count(*) FROM dividend_events_history") == [(2,)]
-        assert query(conn, "SELECT bonus_amount_rmb, bonus_cancel_pub_date FROM dividend_events") == [(1.5, None)]
+        assert query(conn, "SELECT bonus_amount_rmb, bonus_cancel_pub_date FROM dividend_events") == [(0.0, T2)]
         for day, expected in prefix.items():
             assert expected.bonus_amount_rmb.tolist() == [1.5]
             pd.testing.assert_frame_equal(read(conn, day).frame, expected, check_exact=True)
         assert read(conn, T2 + timedelta(days=1)).frame.bonus_amount_rmb.tolist() == [0.0]
+
+
+@pytest.mark.parametrize(
+    ("second_row_overrides", "expected_snapshot", "expected_asof_after_t2"),
+    [
+        pytest.param(
+            {"implementation_pub_date": None, "bonus_cancel_pub_date": T2, "bonus_amount_rmb": 0.0, "source_record_id": 99},
+            (0.0, None, T2),
+            0.0,
+            id="standalone-cancel-t2-after-impl-t0",
+        ),
+        pytest.param(
+            {"implementation_pub_date": T0, "bonus_cancel_pub_date": T2, "bonus_amount_rmb": 0.0, "source_record_id": 50},
+            (0.0, T0, T2),
+            0.0,
+            id="combined-cancel-t2-low-source-id-after-impl-t0",
+        ),
+        pytest.param(
+            {"implementation_pub_date": T2, "bonus_cancel_pub_date": T2, "bonus_amount_rmb": 0.0, "source_record_id": 50},
+            (0.0, T2, T2),
+            0.0,
+            id="same-day-tie-cancel-beats-impl",
+        ),
+        pytest.param(
+            {"board_plan_pub_date": T2, "shareholders_plan_pub_date": T2, "implementation_pub_date": None, "bonus_cancel_pub_date": None, "bonus_amount_rmb": 2.0, "source_record_id": 50},
+            (1.5, T2, None),
+            1.5,
+            id="same-day-tie-impl-beats-shareholders",
+        ),
+    ],
+)
+def test_nere3881_dividend_snapshot_latest_clock_and_cancel_reimpl_parity(
+    db, conn, second_row_overrides, expected_snapshot, expected_asof_after_t2,
+):
+    first = dict(EVENT, source_record_id=101, bonus_amount_rmb=1.5)
+    if second_row_overrides.get("implementation_pub_date") == T2 or second_row_overrides.get("shareholders_plan_pub_date") == T2:
+        first = dict(first, implementation_pub_date=T2)
+    load(db, first)
+    prefix_before = read(conn, T1).frame
+    second = dict(EVENT, **second_row_overrides)
+    load(db, second)
+    # I1: historical prefix before T2 is unchanged.
+    pd.testing.assert_frame_equal(read(conn, T1).frame, prefix_before, check_exact=True)
+    snap = query(conn, "SELECT bonus_amount_rmb, implementation_pub_date, bonus_cancel_pub_date FROM dividend_events")
+    assert snap == [expected_snapshot]
+    assert read(conn, T2 + timedelta(days=1)).frame.bonus_amount_rmb.tolist() == [expected_asof_after_t2]
+
+
+def test_nere3881_dividend_reimplementation_after_cancel_and_blank_stock_code_trim(db, conn):
+    # Cancel at T0 then re-implement at T2 -> snapshot reflects re-implementation at T2.
+    cancelled_first = dict(
+        EVENT, stock_code="S01", implementation_pub_date=None, bonus_cancel_pub_date=T0,
+        bonus_amount_rmb=0.0, source_record_id=100,
+    )
+    reimpl = dict(
+        EVENT, stock_code="S01", implementation_pub_date=T2, bonus_cancel_pub_date=None,
+        bonus_amount_rmb=2.5, source_record_id=101,
+    )
+    # Blank/whitespace stock codes must be rejected; padded stock_code must trim without splitting keys.
+    blank_rows = [
+        dict(EVENT, stock_code="", source_record_id=201),
+        dict(EVENT, stock_code="   ", source_record_id=202),
+        dict(EVENT, stock_code="\t \n", source_record_id=203),
+        dict(EVENT, stock_code=" S02 ", bonus_amount_rmb=3.0, source_record_id=204),
+        dict(EVENT, stock_code="S02", bonus_amount_rmb=3.0, source_record_id=205),
+    ]
+    load(db, cancelled_first, *blank_rows)
+    prefix_s01 = read(conn, T1).frame.query("stock_code == 'S01'").reset_index(drop=True)
+    assert prefix_s01.bonus_amount_rmb.tolist() == [0.0]
+
+    load(db, reimpl)
+    # I1 prefix invariance for S01 before T2.
+    pd.testing.assert_frame_equal(
+        read(conn, T1).frame.query("stock_code == 'S01'").reset_index(drop=True),
+        prefix_s01,
+        check_exact=True,
+    )
+    assert query(
+        conn,
+        "SELECT stock_code, bonus_amount_rmb, implementation_pub_date, bonus_cancel_pub_date "
+        "FROM dividend_events ORDER BY stock_code",
+    ) == [
+        ("S01", 2.5, T2, None),
+        ("S02", 3.0, T0, None),
+    ]
+    assert query(conn, "SELECT DISTINCT stock_code FROM dividend_events_history ORDER BY 1") == [("S01",), ("S02",)]
+    assert query(conn, "SELECT count(*) FROM dividend_events_history WHERE stock_code = 'S02'") == [(1,)]
+    assert query(conn, "SELECT source_record_id FROM dividend_events_history WHERE stock_code = 'S02'") == [(205,)]
+
+
+def test_nere3881_r1_upgrade_refreshes_untouched_dividend_snapshot(db, conn):
+    """Gate 1 R1 P1-1: upgrading legacy DB atomically refreshes untouched snapshots from history."""
+    seed_snapshot(conn)
+    conn.execute(get_table_ddl("dividend_events_history"))
+    conn.execute(
+        "INSERT INTO dividend_events_history BY NAME "
+        f"SELECT *, 100 AS source_record_id, {loader._VERSION_KEY} AS version_key "
+        "FROM dividend_events"
+    )
+    conn.execute(
+        "INSERT INTO dividend_events_history BY NAME "
+        f"SELECT *, 99 AS source_record_id, {loader._VERSION_KEY} AS version_key "
+        "FROM (SELECT * REPLACE (NULL::DATE AS implementation_pub_date, "
+        "?::DATE AS bonus_cancel_pub_date, 0.0 AS bonus_amount_rmb) FROM dividend_events)",
+        [T2],
+    )
+    load(db, dict(EVENT, stock_code="S99"))
+    assert query(
+        conn,
+        "SELECT bonus_amount_rmb, bonus_cancel_pub_date FROM dividend_events WHERE stock_code = 'S00'",
+    ) == [(0.0, T2)]
+    assert query(conn, "SELECT snapshot_clock_v2 FROM meta.dividend_plan_migration") == [(True,)]
+    assert read(conn, T1).frame.query("stock_code == 'S00'").bonus_amount_rmb.tolist() == [1.0]
+    assert read(conn, T2 + timedelta(days=1)).frame.query("stock_code == 'S00'").bonus_amount_rmb.tolist() == [0.0]
+
+
+@pytest.mark.parametrize("path", ["legacy-snapshot", "legacy-history-with-id", "legacy-history-backfill"])
+def test_nere3881_r1_replay_padded_code_from_legacy_store(db, conn, path):
+    """Gate 1 R1 P1-2: legacy padded stock_code normalizes cleanly across snapshot backfill and history migration."""
+    seed_snapshot(conn)
+    conn.execute("UPDATE dividend_events SET stock_code = ' S00 '")
+    if path != "legacy-snapshot":
+        conn.execute(get_table_ddl("dividend_events_history"))
+        src_sql = "100::BIGINT" if path == "legacy-history-with-id" else "NULL::BIGINT"
+        conn.execute(
+            "INSERT INTO dividend_events_history BY NAME "
+            f"SELECT *, {src_sql} AS source_record_id, {loader._VERSION_KEY} AS version_key "
+            "FROM dividend_events"
+        )
+        conn.execute("CREATE SCHEMA IF NOT EXISTS meta")
+        conn.execute("CREATE TABLE meta.dividend_snapshot_backfill (version_key VARCHAR PRIMARY KEY)")
+        if path == "legacy-history-backfill":
+            conn.execute("INSERT INTO meta.dividend_snapshot_backfill SELECT version_key FROM dividend_events_history")
+        conn.execute(
+            "CREATE TABLE meta.dividend_plan_migration AS "
+            "SELECT false AS legacy_history_gap, true AS progress_key, true AS event_type_key"
+        )
+    load(db, dict(EVENT, stock_code=" S00 "))
+    assert query(conn, "SELECT stock_code FROM dividend_events") == [("S00",)]
+    assert query(conn, "SELECT stock_code, source_record_id FROM dividend_events_history") == [("S00", 100)]
+    assert read(conn, T1).frame.stock_code.tolist() == ["S00"]
+
+
+@pytest.mark.parametrize("with_history", [False, True], ids=["snapshot-only", "with-history"])
+def test_nere3881_r1_padded_code_normalization_conflict_rolls_back(db, conn, with_history):
+    """Gate 1 R1 P1-2: conflicting payloads colliding after stock_code trim raise ValueError and roll back."""
+    seed_snapshot(conn)
+    conn.execute("""
+        INSERT INTO dividend_events (stock_code, company_name, report_date, a_ex_dividend_date,
+                                     bonus_type, implementation_pub_date, bonus_amount_rmb)
+        VALUES (' S00 ', 'Example', '2025-12-31', '2026-02-01', 'cash', '2026-01-05', 2)
+    """)
+    if with_history:
+        conn.execute(get_table_ddl("dividend_events_history"))
+        conn.execute(
+            "INSERT INTO dividend_events_history BY NAME "
+            f"SELECT *, 100 AS source_record_id, {loader._VERSION_KEY} AS version_key FROM dividend_events"
+        )
+    with pytest.raises(ValueError, match="version_key"):
+        load(db, dict(EVENT, stock_code="S99"))
+    assert sorted(query(conn, "SELECT stock_code, bonus_amount_rmb FROM dividend_events")) == [
+        (" S00 ", 2.0), ("S00", 1.0),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("low_stage", "high_stage", "high_col"),
+    [
+        pytest.param(
+            {"board_plan_pub_date": T2, "shareholders_plan_pub_date": None, "implementation_pub_date": None, "source_record_id": 101},
+            {"board_plan_pub_date": None, "shareholders_plan_pub_date": T2, "implementation_pub_date": None, "source_record_id": 99},
+            "shareholders_plan_pub_date",
+            id="shareholders-beats-board-despite-lower-source-id",
+        ),
+        pytest.param(
+            {"board_plan_pub_date": None, "shareholders_plan_pub_date": T2, "implementation_pub_date": None, "source_record_id": 101},
+            {"board_plan_pub_date": None, "shareholders_plan_pub_date": None, "implementation_pub_date": T2, "source_record_id": 99},
+            "implementation_pub_date",
+            id="impl-beats-shareholders-despite-lower-source-id",
+        ),
+    ],
+)
+def test_nere3881_r1_snapshot_and_pit_agree_on_same_day_stage_priority(db, conn, low_stage, high_stage, high_col):
+    """Gate 1 R1 P1-3: snapshot and PIT reader agree on same-day stage priority regardless of source_record_id."""
+    row_low = dict(EVENT, **low_stage)
+    row_high = dict(EVENT, **high_stage)
+    load(db, row_low, row_high)
+    assert query(conn, f"SELECT {high_col} FROM dividend_events") == [(T2,)]
+    assert read(conn, T2).frame.empty
+    visible = read(conn, T2 + timedelta(days=1)).frame
+    assert visible[high_col].dt.date.tolist() == [T2]

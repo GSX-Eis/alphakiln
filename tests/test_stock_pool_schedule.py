@@ -619,3 +619,137 @@ def test_explicit_schedule_validates_after_overriding_template(unit, template):
     before = deepcopy(policy)
     assert resolve_schedule(policy, {'unit': unit}) == expected
     assert policy == before
+
+
+# ---- NERE-3881: Wide/long pool filter chronological parity (#14) & sort_by tie-break/missing rows (#32) ----
+
+
+def test_nere3881_wide_and_long_pool_filter_date_order_and_prefix_invariance():
+    from utils.dynamic_stock_pool import (
+        apply_date_level_pool_filter_to_long_df,
+        apply_date_level_pool_filter_to_wide_df,
+    )
+
+    pools = {'2023-2-1': ['A'], '2023-10-01': ['B'], '2023-11-1': ['A']}
+    obs_dates = pd.to_datetime(['2023-01-15', '2023-03-01', '2023-10-15', '2023-11-15'])
+    wide = pd.DataFrame(
+        {'A': [1.0, 2.0, 3.0, 4.0], 'B': [10.0, 20.0, 30.0, 40.0], 'C': [100.0, 200.0, 300.0, 400.0]},
+        index=obs_dates,
+    )
+    wide.index.name = 'date'
+
+    filtered_wide = apply_date_level_pool_filter_to_wide_df(wide, pools)
+    assert list(filtered_wide.columns) == ['A', 'B']
+    assert filtered_wide.loc['2023-01-15'].isna().all()
+    assert filtered_wide.loc['2023-03-01', 'A'] == 2.0 and pd.isna(filtered_wide.loc['2023-03-01', 'B'])
+    assert pd.isna(filtered_wide.loc['2023-10-15', 'A']) and filtered_wide.loc['2023-10-15', 'B'] == 30.0
+    assert filtered_wide.loc['2023-11-15', 'A'] == 4.0 and pd.isna(filtered_wide.loc['2023-11-15', 'B'])
+
+    # Parity with long-format filter on every date and stock.
+    long_df = wide.stack().rename('val').to_frame()
+    long_df.index.names = ['date', 'stock_code']
+    filtered_long = apply_date_level_pool_filter_to_long_df(long_df, pools)
+    expected_from_long = (
+        filtered_long['val'].unstack('stock_code').reindex(index=obs_dates).rename_axis(columns=None)
+    )
+    pd.testing.assert_frame_equal(filtered_wide, expected_from_long)
+
+    # I1 prefix invariance: appending a future pool or mutating future values does not alter historical prefix.
+    pools_future = {**pools, '2024-01-01': ['C']}
+    wide_extended = pd.concat([
+        wide,
+        pd.DataFrame({'A': [999.0], 'B': [999.0], 'C': [999.0]}, index=pd.to_datetime(['2024-01-15'])),
+    ])
+    wide_extended.index.name = 'date'
+    filtered_future = apply_date_level_pool_filter_to_wide_df(wide_extended, pools_future)
+    pd.testing.assert_frame_equal(filtered_future.loc[obs_dates, ['A', 'B']], filtered_wide)
+    assert filtered_future.loc['2023-11-15', 'C'] != filtered_future.loc['2023-11-15', 'C']  # NaN
+    assert filtered_future.loc['2024-01-15', 'C'] == 999.0
+
+    # Preserves empty-mapping and empty-df entry contracts; rejects duplicate parsed pool dates.
+    pd.testing.assert_frame_equal(apply_date_level_pool_filter_to_wide_df(wide, {}), wide)
+    pd.testing.assert_frame_equal(apply_date_level_pool_filter_to_wide_df(wide.iloc[:0], pools), wide.iloc[:0])
+    with pytest.raises(ValueError, match='unique'):
+        apply_date_level_pool_filter_to_wide_df(wide, {'2023-02': ['A'], '2023-02-01': ['B']})
+
+
+@pytest.mark.parametrize('insert_order', [('B', 'A'), ('A', 'B')], ids=['B-then-A', 'A-then-B'])
+@pytest.mark.parametrize('ascending', [False, True], ids=['desc', 'asc'])
+def test_nere3881_sort_by_deterministic_tie_break_and_explicit_missing_exclusion(
+    insert_order, ascending, caplog, monkeypatch,
+):
+    with duckdb.connect() as conn:
+        conn.execute('CREATE TABLE factor_data (date DATE, stock_code VARCHAR, val_market_cap DOUBLE)')
+        conn.execute('CREATE TABLE price_data_daily (date DATE, stock_code VARCHAR, volume DOUBLE)')
+        # Prior fundamental snapshot has candidates A, B, C; future date has extreme values (I1 check).
+        conn.executemany(
+            'INSERT INTO factor_data VALUES (?, ?, ?)',
+            [
+                ('2026-01-13', insert_order[0], 10.0),
+                ('2026-01-13', insert_order[1], 10.0),
+                ('2026-01-13', 'C', 20.0),
+                ('2026-01-14', 'A', 1e9),
+                ('2026-01-14', 'B', -1e9),
+                ('2026-01-14', 'C', 1e9),
+            ],
+        )
+        # Price table on trading_date omits candidate C and ties A/B on volume=50.0.
+        conn.executemany(
+            'INSERT INTO price_data_daily VALUES (?, ?, ?)',
+            [
+                ('2026-01-14', insert_order[0], 50.0),
+                ('2026-01-14', insert_order[1], 50.0),
+            ],
+        )
+        manager = DynamicStockPoolManager(conn, price_table='price_data_daily', data_bindings={})
+        logs = []
+        monkeypatch.setattr(manager, '_save_filter_log', logs.append)
+
+        # Fundamental sort_by retains prior-date snapshot contract (C=20 vs A=B=10 on 2026-01-13, ignoring 2026-01-14).
+        fund_sorted = manager._select_stock_pool(
+            datetime(2026, 1, 14), [], sort_by='val_market_cap', ascending=ascending,
+        )
+        assert fund_sorted == (['A', 'B', 'C'] if ascending else ['C', 'A', 'B'])
+
+        # Price sort_by ties A/B deterministically with stock_code ASC and explicitly excludes missing C with log count.
+        caplog.clear()
+        with caplog.at_level('WARNING', logger='DynamicStockPool'):
+            top1 = manager._select_stock_pool(
+                datetime(2026, 1, 14), [], max_stocks=1, sort_by='volume', ascending=ascending,
+            )
+            full = manager._select_stock_pool(
+                datetime(2026, 1, 14), [], sort_by='volume', ascending=ascending,
+            )
+        assert top1 == ['A']
+        assert full == ['A', 'B']
+        assert 'Excluded 1 candidate(s) missing from sort table' in caplog.text
+        missing_steps = [s for s in logs[-1]['filter_steps'] if s['type'] == 'sort_missing']
+        assert len(missing_steps) == 1
+        assert missing_steps[0]['before'] == 3 and missing_steps[0]['after'] == 2
+        assert missing_steps[0]['removed'] == 1 and missing_steps[0]['removed_samples'] == ['C']
+
+
+def test_nere3881_sort_by_duplicate_key_and_all_missing_raise(caplog):
+    with duckdb.connect() as conn:
+        conn.execute('CREATE TABLE factor_data (date DATE, stock_code VARCHAR, val_market_cap DOUBLE)')
+        conn.execute('CREATE TABLE price_data_daily (date DATE, stock_code VARCHAR, volume DOUBLE)')
+        conn.executemany(
+            'INSERT INTO factor_data VALUES (?, ?, ?)',
+            [('2026-01-13', 'A', 10.0), ('2026-01-13', 'B', 20.0)],
+        )
+        manager = DynamicStockPoolManager(conn, price_table='price_data_daily', data_bindings={})
+
+        # All candidates missing from sort table raises diagnosable ValueError with excluded count.
+        with caplog.at_level('WARNING', logger='DynamicStockPool'):
+            with pytest.raises(ValueError, match=r'No sort values.*excluded=2/2'):
+                manager._select_stock_pool(datetime(2026, 1, 14), [], sort_by='volume')
+        assert 'Excluded all 2 candidate(s) missing from sort table' in caplog.text
+
+        # Duplicate primary keys in sort table raise explicit ValueError instead of silent drop_duplicates.
+        conn.executemany(
+            'INSERT INTO price_data_daily VALUES (?, ?, ?)',
+            [('2026-01-14', 'A', 10.0), ('2026-01-14', 'A', 99.0), ('2026-01-14', 'B', 20.0)],
+        )
+        manager.clear_cache()
+        with pytest.raises(ValueError, match=r'Duplicate sort rows.*\[' + "'A'" + r'\]'):
+            manager._select_stock_pool(datetime(2026, 1, 14), [], sort_by='volume')

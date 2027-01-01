@@ -125,6 +125,39 @@ class StockFilter:
         return f"StockFilter(field='{self.field}', operator='{self.operator}', value={self.value})"
 
 
+def _parse_sorted_pool_schedule(
+    monthly_stock_pools: Mapping[Any, Any],
+) -> Tuple[pd.DatetimeIndex, Tuple[Any, ...]]:
+    """Parse, validate, and chronologically sort effective pool dates."""
+    pool_dates = pd.DatetimeIndex([pd.to_datetime(key) for key in monthly_stock_pools])
+    if pool_dates.hasnans or pool_dates.tz is not None or not pool_dates.is_unique:
+        raise ValueError("Stock pool dates must be valid, timezone-naive and unique")
+    order = np.argsort(pool_dates.to_numpy(dtype="datetime64[ns]"), kind="mergesort")
+    keys = list(monthly_stock_pools.keys())
+    return pool_dates.take(order), tuple(keys[i] for i in order)
+
+
+def _map_dates_to_pool_keys(
+    parsed_dates: pd.DatetimeIndex,
+    sorted_pool_dates: pd.DatetimeIndex,
+    pool_periods: Tuple[Any, ...],
+) -> Dict[pd.Timestamp, Any]:
+    """Map each unique observation date to the latest effective_date <= observation_date."""
+    unique_dates = parsed_dates.unique()
+    positions = (
+        np.searchsorted(
+            sorted_pool_dates.to_numpy(dtype="datetime64[ns]"),
+            unique_dates.to_numpy(dtype="datetime64[ns]"),
+            side="right",
+        )
+        - 1
+    )
+    return {
+        idx_date: (pool_periods[int(pos)] if pos >= 0 else None)
+        for idx_date, pos in zip(unique_dates, positions)
+    }
+
+
 def apply_date_level_pool_filter_to_wide_df(
     factor_df: pd.DataFrame, 
     monthly_stock_pools: Dict[str, List[str]],
@@ -150,54 +183,32 @@ def apply_date_level_pool_filter_to_wide_df(
     """
     if factor_df.empty or not monthly_stock_pools:
         return factor_df.copy()
-    
-    # 创建因子值副本
+
     result_df = factor_df.copy()
-    
-    # 将股票池键解析为日期并排序
-    pool_periods = sorted(monthly_stock_pools.keys())
-    pool_dates = [pd.to_datetime(p) for p in pool_periods]
-    
-    # 预先构建日期到股票池的映射，避免重复查找
-    date_to_pool: Dict[str, set] = {}
-    for pool_key in pool_periods:
-        date_to_pool[pool_key] = set(monthly_stock_pools[pool_key] or [])
-    
-    # 为每个唯一的因子日期确定适用的股票池
-    unique_dates = pd.to_datetime(result_df.index).unique()
-    
-    # 创建日期范围到股票池的映射 (优化性能)
-    date_pool_mapping = {}
-    for idx_date in unique_dates:
-        # 找到该日期对应的调仓周期（最后一个 <= idx_date 的周期）
-        applicable_pool_key = None
-        for pool_key, pool_dt in zip(pool_periods, pool_dates):
-            if pool_dt <= idx_date:
-                applicable_pool_key = pool_key
-            else:
-                break
-        date_pool_mapping[idx_date] = applicable_pool_key
-    
-    # 应用过滤：使用向量化操作优化性能
-    for idx_date in result_df.index:
-        idx_date_normalized = pd.to_datetime(idx_date)
-        applicable_pool_key = date_pool_mapping.get(idx_date_normalized)
-        
-        if applicable_pool_key is None:
-            # 日期早于所有股票池周期，所有值设为 NaN
-            result_df.loc[idx_date, :] = np.nan
-        else:
-            # 获取该周期的股票池
-            pool_stocks = date_to_pool[applicable_pool_key]
-            
-            # 使用向量化操作：设置不在池中的股票为 NaN
-            cols_to_nan = [col for col in result_df.columns if col not in pool_stocks]
-            if cols_to_nan:
-                result_df.loc[idx_date, cols_to_nan] = np.nan
-    
-    # 删除全为 NaN 的列（整个期间都不在任何股票池中的股票）
+    sorted_pool_dates, pool_periods = _parse_sorted_pool_schedule(monthly_stock_pools)
+    date_to_pool: Dict[Any, set] = {
+        pool_key: set(monthly_stock_pools[pool_key] or [])
+        for pool_key in pool_periods
+    }
+
+    parsed_dates = pd.DatetimeIndex(pd.to_datetime(result_df.index))
+    if parsed_dates.hasnans or parsed_dates.tz is not None:
+        raise ValueError("Panel dates must be valid and timezone-naive")
+    date_pool_mapping = _map_dates_to_pool_keys(parsed_dates, sorted_pool_dates, pool_periods)
+
+    columns = result_df.columns
+    pool_col_masks = {
+        pool_key: np.fromiter((col in stocks for col in columns), dtype=bool, count=len(columns))
+        for pool_key, stocks in date_to_pool.items()
+    }
+    keep_mask = np.zeros(result_df.shape, dtype=bool)
+    for row_idx, obs_date in enumerate(parsed_dates):
+        applicable_pool_key = date_pool_mapping[obs_date]
+        if applicable_pool_key is not None:
+            keep_mask[row_idx] = pool_col_masks[applicable_pool_key]
+
+    result_df = result_df.where(keep_mask)
     result_df = result_df.dropna(axis=1, how='all')
-    
     return result_df
 
 
@@ -210,14 +221,9 @@ def date_level_pool_mask_for_long_df(
     if not isinstance(monthly_stock_pools, Mapping) or not monthly_stock_pools:
         raise ValueError("Stock pool history must be a nonempty mapping; use [] for an empty period")
 
-    # 按实际日期排序，保留历史 YYYY-MM 和可解析日期键。
-    pool_dates = pd.DatetimeIndex([pd.to_datetime(key) for key in monthly_stock_pools])
-    if pool_dates.hasnans or pool_dates.tz is not None or not pool_dates.is_unique:
-        raise ValueError("Stock pool dates must be valid, timezone-naive and unique")
-    periods = sorted(zip(pool_dates, monthly_stock_pools))
-    sorted_pool_dates, pool_periods = zip(*periods)
+    sorted_pool_dates, pool_periods = _parse_sorted_pool_schedule(monthly_stock_pools)
 
-    date_to_pool: Dict[str, set] = {}
+    date_to_pool: Dict[Any, set] = {}
     for pool_key in pool_periods:
         members = monthly_stock_pools[pool_key]
         if not isinstance(members, (list, tuple)) or any(
@@ -237,19 +243,7 @@ def date_level_pool_mask_for_long_df(
     if len(parsed_dates) == 0:
         return np.zeros(0, dtype=bool)
 
-    # 为每个唯一日期确定适用的股票池键
-    # 使用 <= 匹配：找到最后一个 rebalance_date <= factor_date（即当前生效的池）
-    # 与 apply_date_level_pool_filter_to_wide_df 逻辑保持一致，避免前视偏差
-    unique_dates = parsed_dates.unique()
-    date_pool_mapping = {}
-    for idx_date in unique_dates:
-        applicable_pool_key = None
-        for pool_key, pool_dt in zip(pool_periods, sorted_pool_dates):
-            if pool_dt <= idx_date:
-                applicable_pool_key = pool_key
-            else:
-                break
-        date_pool_mapping[idx_date] = applicable_pool_key
+    date_pool_mapping = _map_dates_to_pool_keys(parsed_dates, sorted_pool_dates, pool_periods)
 
     def is_in_pool(date, stock):
         pool_key = date_pool_mapping.get(date)
@@ -868,12 +862,42 @@ class DynamicStockPoolManager:
             table = sort_table
             date = fund_date if self._is_fundamental_field(sort_by) else trading_date_str
             stocks = ', '.join(_sql_string_literal(stock) for stock in candidates)
-            frame = self._execute_sql(f"SELECT stock_code, {sort_by} FROM {table} WHERE date = '{date}' "
+            select_cols = 'stock_code' if sort_by == 'stock_code' else f'stock_code, {sort_by}'
+            frame = self._execute_sql(f"SELECT {select_cols} FROM {table} WHERE date = '{date}' "
                                       f"AND stock_code IN ({stocks})")
             if frame.empty:
-                raise ValueError(f'No sort values for {sort_by!r} on {date}')
-            frame = frame.drop_duplicates(subset=['stock_code'])
-            candidates = frame.sort_values(by=sort_by, ascending=ascending).stock_code.tolist()
+                self.logger.warning(
+                    "Excluded all %d candidate(s) missing from sort table %r on %s for sort_by=%r",
+                    len(candidates), table, date, sort_by,
+                )
+                raise ValueError(
+                    f"No sort values for {sort_by!r} on {date} "
+                    f"(table={table!r}, excluded={len(candidates)}/{len(candidates)})"
+                )
+            dup_mask = frame['stock_code'].duplicated(keep=False)
+            if dup_mask.any():
+                dup_codes = sorted(frame.loc[dup_mask, 'stock_code'].astype(str).unique().tolist())
+                raise ValueError(
+                    f"Duplicate sort rows for {sort_by!r} in {table!r} on {date}: {dup_codes[:5]}"
+                )
+            before_sort = set(candidates)
+            present = set(frame['stock_code'].tolist())
+            missing_candidates = sorted(before_sort - present)
+            if missing_candidates:
+                self.logger.warning(
+                    "Excluded %d candidate(s) missing from sort table %r on %s for sort_by=%r (samples: %s)",
+                    len(missing_candidates), table, date, sort_by, missing_candidates[:20],
+                )
+                current = present
+                record(
+                    StockFilter(sort_by, 'is_not_missing', True, f'sort_by {sort_by} row present'),
+                    date, 'sort_missing', before_sort, table=table,
+                )
+            sort_cols = ['stock_code'] if sort_by == 'stock_code' else [sort_by, 'stock_code']
+            sort_orders = [ascending] if sort_by == 'stock_code' else [ascending, True]
+            candidates = frame.sort_values(
+                by=sort_cols, ascending=sort_orders, kind='mergesort',
+            )['stock_code'].tolist()
         if max_stocks is not None:
             candidates = candidates[:max_stocks]
         log['final_count'] = len(candidates)

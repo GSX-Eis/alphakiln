@@ -510,6 +510,7 @@ def _build_legacy_from(
         eff_types = {**s_types, **p_types, **({"lifecycle_stage": "VARCHAR"} if is_div else {})}
         per_src = (f"({p_sql}) AS _lp", f"({s_sql}) AS _ls")
         return f"({p_sql} UNION {s_sql}) AS _lsrc", _domain_extras(spec.special_check, eff_types, include_dividend_stage=True), eff_types, per_src, frozenset()
+    _reject_bool_value_cols(val_cols, p_types)
     eff_types = dict(p_types)
     if is_div and "lifecycle_stage" not in eff_types:
         prim = f"(SELECT *, 'implementation'::VARCHAR AS \"lifecycle_stage\" FROM {prim}) AS _dp"
@@ -845,6 +846,7 @@ def reconcile_table(target_conn: duckdb.DuckDBPyConnection, legacy_conn: duckdb.
     """Run read-only pre-join uniqueness, full-window recall, tolerance, and special-invariant checks."""
     key_pairs, val_pairs, bool_pairs, exact_pairs = (tuple(_col_pair(c) for c in g) for g in (spec.join_keys, spec.value_columns, spec.bool_columns, spec.exact_columns))
     t_types, date_pair = _table_col_types(target_conn, spec.target_table), spec.resolved_date_pair()
+    _reject_bool_value_cols({p[0] for p in val_pairs}, t_types)
     t_date, l_date = date_pair if date_pair else (None, None)
     all_pairs = list(dict.fromkeys((*key_pairs, *val_pairs, *bool_pairs, *exact_pairs)))
     t_from = _sql_ref(spec.target_table)
