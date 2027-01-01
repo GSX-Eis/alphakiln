@@ -733,3 +733,16 @@ def test_fixed_alpha_rejects_invalid_configured_range(grid):
     cfg = dict(model_type="lasso", lasso_use_cv=False, alpha=.05, lasso_alpha_range=grid)
     with pytest.raises(ValueError, match="lasso_alpha_range"):
         QlibLinearWrapper(cfg).fit(data)
+
+
+@pytest.mark.parametrize("options", [{"enabled": False}, {}])
+def test_fixed_fit_allows_disabled_nested_support_config(options):
+    cfg = dict(model_type="elasticnet", lasso_use_cv=False, alpha=.05,
+               l1_ratio_range=[.5])
+    data, _ = _rank_panel()
+    expected = QlibLinearWrapper(cfg).fit(data)
+    data, _ = _rank_panel()
+    cfg["support_stability"] = dict(options, nested_complementary_pairs=[1, 2, 3])
+    actual = QlibLinearWrapper(cfg).fit(data)
+    assert (actual["alpha"], actual["cv_folds"]) == (.05, 0)
+    assert actual["coefficients"] == expected["coefficients"]

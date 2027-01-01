@@ -230,12 +230,11 @@ def validate_synthesis_options(config: dict[str, Any]) -> None:
         if not config.get("lasso_use_cv", True) and (not native_metric or truncate):
             raise ValueError("lasso_use_cv=False requires a native param_search_metric without truncation")
         stability = config.get("support_stability", {})
-        if not config.get("lasso_use_cv", True) and stability.get("nested_complementary_pairs"):
-            raise ValueError("nested_complementary_pairs requires lasso_use_cv=True")
-        if stability.get("enabled") and (
-            truncate or "param_search_metric" in config or "rerank_top_m" in config
-        ):
-            raise ValueError("support_stability owns selection and conflicts with param_search_metric or reranking")
+        if stability.get("enabled"):
+            if not config.get("lasso_use_cv", True) and stability.get("nested_complementary_pairs"):
+                raise ValueError("nested_complementary_pairs requires lasso_use_cv=True")
+            if truncate or "param_search_metric" in config or "rerank_top_m" in config:
+                raise ValueError("support_stability owns selection and conflicts with param_search_metric or reranking")
         if metric == "gt_score" and not truncate:
             raise ValueError("param_search_metric=gt_score requires eval_truncate_bottom_pct > 0")
         # Custom objectives truncate directly across the full grid, without a shortlist.
