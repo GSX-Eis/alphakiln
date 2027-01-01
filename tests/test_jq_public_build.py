@@ -1654,3 +1654,48 @@ def test_strip_package_imports_preserves_factor_contract_when_target_name_shadow
     assert built.lookback_sessions == 5
 
 
+@pytest.mark.parametrize(
+    ('case_id', 'class_body', 'check'),
+    [
+        (
+            'class_ordinary_import_shadows_module_contract_alias',
+            '    FACTOR_CONTRACT = FC(3, required_fields=("close",))\n'
+            '    import math as FC\n'
+            '    FLOOR = FC.floor(1.7)\n'
+            '    def calculate_factor(self, data): return self.FLOOR\n',
+            lambda ns: ns['ReviewFactor'].FLOOR == 1 and ns['ReviewFactor'].FACTOR_CONTRACT.lookback_sessions == 3,
+        ),
+        (
+            'class_ordinary_import_before_stripped_contract_alias',
+            '    import math as FC\n'
+            '    FLOOR = FC.floor(2.9)\n'
+            '    from utils.contracts.factor_contract import FactorContract as FC\n'
+            '    FACTOR_CONTRACT = FC(4, required_fields=("close",))\n'
+            '    def calculate_factor(self, data): return self.FLOOR\n',
+            lambda ns: ns['ReviewFactor'].FLOOR == 2 and ns['ReviewFactor'].FACTOR_CONTRACT.lookback_sessions == 4,
+        ),
+    ],
+)
+def test_class_import_shadows_module_contract_alias(tmp_path, monkeypatch, case_id, class_body, check):
+    """NERE-3892 Gate 1 R2 P1 (I5): retained class-body imports shadow module aliases in statement order."""
+    import sys
+
+    source = tmp_path / f'{case_id}.py'
+    source.write_text(
+        'from utils.factor_base import FactorBase\n'
+        'from utils.contracts.factor_contract import FactorContract as FC\n'
+        'class ReviewFactor(FactorBase):\n'
+        + class_body,
+        encoding='utf-8',
+    )
+    out = tmp_path / f'{case_id}_bundle.py'
+    assert builder.build_jq_strategy_main([
+        '--public', '--factor-files', str(source), '--single-file', '--out', str(out),
+    ]) == 0
+    for name in ('factor_base', 'utils.factor_base', 'jq_adapter', 'utils.jq_adapter'):
+        monkeypatch.setitem(sys.modules, name, sys.modules.get(name))
+    ns = {'__name__': f'review_bundle_{case_id}'}
+    exec(out.read_text(encoding='utf-8'), ns)
+    assert check(ns), case_id
+
+

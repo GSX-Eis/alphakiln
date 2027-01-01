@@ -112,7 +112,22 @@ def _extract_scope_aliases(stmts: List[ast.AST], factor_mod_imports: Dict[int, S
                     alias_roots.add(pfx[0])
     return cls_aliases, contract_pfx, factor_pfx, alias_roots
 
-def _scope_bindings(stmts: List[ast.AST], exclude_alias_roots: Set[str] = frozenset()) -> Tuple[Set[str], Set[str]]:
+def _retained_import_names(node: ast.Import | ast.ImportFrom, factor_sym_aliases: Optional[Dict[int, List[Tuple[str, str, str]]]]) -> Set[str]:
+    if isinstance(node, ast.Import):
+        return {a.asname or a.name.split(".")[0] for a in node.names if a.name == "numba" or not _is_project_mod(a.name)}
+    if factor_sym_aliases and id(node) in factor_sym_aliases:
+        return {loc for loc, _, _ in factor_sym_aliases[id(node)]}
+    if node.level == 0 and (node.module in _NUMBA_MODULES or not _is_project_mod(node.module or "")):
+        return {a.asname or a.name for a in node.names if a.name != "*"}
+    return set()
+
+def _scope_bindings(
+    stmts: List[ast.AST],
+    exclude_alias_roots: Set[str] = frozenset(),
+    *,
+    retained_imports_only: bool = False,
+    factor_sym_aliases: Optional[Dict[int, List[Tuple[str, str, str]]]] = None,
+) -> Tuple[Set[str], Set[str]]:
     bound, globals_ = set(), set()
     for cur in _iter_scope_nodes(stmts):
         if isinstance(cur, ast.Global):
@@ -133,7 +148,11 @@ def _scope_bindings(stmts: List[ast.AST], exclude_alias_roots: Set[str] = frozen
         elif isinstance(cur, ast.ExceptHandler) and cur.name:
             bound.add(cur.name)
         elif isinstance(cur, (ast.Import, ast.ImportFrom)):
-            names = {a.asname or (a.name.split(".")[0] if isinstance(cur, ast.Import) else a.name) for a in cur.names if a.name != "*"}
+            names = (
+                _retained_import_names(cur, factor_sym_aliases)
+                if retained_imports_only
+                else {a.asname or (a.name.split(".")[0] if isinstance(cur, ast.Import) else a.name) for a in cur.names if a.name != "*"}
+            )
             bound.update(names - exclude_alias_roots)
         elif _MATCH_BINDING and isinstance(cur, _MATCH_BINDING) and cur.name:
             bound.add(cur.name)
@@ -204,8 +223,9 @@ def _rewrite_aliases_in_tree(
             seen: Set[str] = set()
             for i, s in enumerate(node.body):
                 node.body[i] = _rw(s, enc, cls_s, frozenset(seen), frozenset(m_cls), frozenset(m_cpfx), frozenset(m_fpfx))
-                if not isinstance(s, (ast.Import, ast.ImportFrom)):
-                    seen.update(_scope_bindings([s])[0])
+                _, _, _, s_roots = _extract_scope_aliases([s], factor_mod_imports)
+                seen -= s_roots
+                seen.update(_scope_bindings([s], exclude_alias_roots=s_roots, retained_imports_only=True, factor_sym_aliases=factor_sym_aliases)[0])
             return node
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             all_args = [*getattr(node.args, "posonlyargs", ()), *node.args.args, *node.args.kwonlyargs, *([node.args.vararg] if node.args.vararg else ()), *([node.args.kwarg] if node.args.kwarg else ())]
@@ -234,12 +254,16 @@ def _rewrite_aliases_in_tree(
             node.decorator_list, node.bases = [_rw(d, enc, cls_s, mod_s, c_cls, c_pfx, f_pfx) for d in node.decorator_list], [_rw(b, enc, cls_s, mod_s, c_cls, c_pfx, f_pfx) for b in node.bases]
             for kw in node.keywords:
                 kw.value = _rw(kw.value, enc, cls_s, mod_s, c_cls, c_pfx, f_pfx)
-            l_cls, l_cpfx, l_fpfx, l_roots = _extract_scope_aliases(node.body, factor_mod_imports)
+            active_cls, active_cpfx, active_fpfx = set(c_cls), set(c_pfx), set(f_pfx)
             seen_cls: Set[str] = set()
             for i, s in enumerate(node.body):
-                node.body[i] = _rw(s, enc, frozenset(seen_cls), mod_s, c_cls | l_cls, c_pfx | l_cpfx, f_pfx | l_fpfx)
-                if not isinstance(s, (ast.Import, ast.ImportFrom)):
-                    seen_cls.update(_scope_bindings([s])[0])
+                node.body[i] = _rw(s, enc, frozenset(seen_cls), mod_s, frozenset(active_cls), frozenset(active_cpfx), frozenset(active_fpfx))
+                s_cls, s_cpfx, s_fpfx, s_roots = _extract_scope_aliases([s], factor_mod_imports)
+                active_cls |= s_cls
+                active_cpfx |= s_cpfx
+                active_fpfx |= s_fpfx
+                seen_cls -= s_roots
+                seen_cls.update(_scope_bindings([s], exclude_alias_roots=s_roots, retained_imports_only=True, factor_sym_aliases=factor_sym_aliases)[0])
             return node
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)) and node.generators:
             node.generators[0].iter = _rw(node.generators[0].iter, enc, cls_s, mod_s, c_cls, c_pfx, f_pfx)
