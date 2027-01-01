@@ -1267,3 +1267,255 @@ def test_explicit_yaml_requirements_rejects_empty_entries_and_blank_fields(
     bundle = tmp_path / f'{case_id}_clean_bundle.py'
     bundle.write_text('class SynthFactor(object):\n    pass\n', encoding='utf-8')
     assert run_check(factor=source, factor_class='SynthFactor', bundle=bundle, requirements=req_yaml)['status'] == 'FAIL'
+
+
+@pytest.mark.parametrize(
+    ('case_id', 'files', 'root_src', 'expected_fragments'),
+    [
+        (
+            'spec1_alias_conflict',
+            {
+                'one.py': 'from math import floor as op\ndef f1(x): return op(x)\n',
+                'two.py': 'from math import ceil as op\ndef f2(x): return op(x)\n',
+            },
+            'from factors.one import f1\nfrom factors.two import f2\ndef run(x): return (f1(x), f2(x))\n',
+            ('factor_dependency_binding_conflict: op', 'factors/one.py:1', 'factors/two.py:1'),
+        ),
+        (
+            'spec3_import_vs_def',
+            {
+                'imp.py': 'from math import floor as foo\ndef use_imp(x): return foo(x)\n',
+                'dfn.py': '\ndef foo(x): return x + 10\n',
+            },
+            'from factors.imp import use_imp\nfrom factors.dfn import foo\n',
+            ('factor_dependency_binding_conflict: foo', 'factors/imp.py:1', 'factors/dfn.py:2'),
+        ),
+        (
+            'dotted_import_pkg_vs_alias',
+            {
+                'u1.py': 'import urllib.parse\ndef q(s): return urllib.parse.quote(s)\n',
+                'u2.py': 'import os as urllib\ndef u(): return urllib.name\n',
+            },
+            'from factors.u1 import q\nfrom factors.u2 import u\n',
+            ('factor_dependency_binding_conflict: urllib', 'factors/u1.py:1', 'factors/u2.py:1'),
+        ),
+        (
+            'dotted_import_pkg_vs_def',
+            {
+                'u1.py': 'import urllib.parse\ndef q(s): return urllib.parse.quote(s)\n',
+                'u2.py': 'def urllib(): return 1\n',
+            },
+            'from factors.u1 import q\nfrom factors.u2 import urllib\n',
+            ('factor_dependency_binding_conflict: urllib', 'factors/u1.py:1', 'factors/u2.py:1'),
+        ),
+        (
+            'dep_vs_root_import_conflict',
+            {'one.py': 'from math import floor as op\ndef f1(x): return op(x)\n'},
+            'from factors.one import f1\nfrom math import ceil as op\n',
+            ('factor_dependency_binding_conflict: op', 'factors/one.py:1', '<root>:2'),
+        ),
+        (
+            'reserved_factor_base_alias',
+            {},
+            'from math import floor as FactorBase\n',
+            ('factor_dependency_binding_conflict: FactorBase', '<root>:1', '<bundle_reserved>:0'),
+        ),
+        (
+            'reserved_pd_alias',
+            {'bad.py': 'import math as pd\ndef f(): return pd.pi\n'},
+            'from factors.bad import f\n',
+            ('factor_dependency_binding_conflict: pd', 'factors/bad.py:1', '<bundle_reserved>:0'),
+        ),
+        (
+            'factor_symbol_alias_conflict',
+            {
+                'base.py': 'def a(): return 1\ndef b(): return 2\n',
+                'r1.py': 'from factors.base import a as op\n',
+                'r2.py': 'from factors.base import b as op\n',
+            },
+            'from factors.r1 import op\nfrom factors.r2 import op\n',
+            ('factor_dependency_binding_conflict: op', 'factors/r1.py:1', 'factors/r2.py:1'),
+        ),
+        (
+            'spec3_wildcard_root',
+            {},
+            '\nfrom math import *\ndef f(x): return floor(x)\n',
+            ('factor_dependency_wildcard_import_unsupported:', '<root>:2', 'from math import *'),
+        ),
+        (
+            'spec3_wildcard_dep',
+            {'star.py': 'x = 1\nfrom math import *\n'},
+            'from factors.star import x\n',
+            ('factor_dependency_wildcard_import_unsupported:', 'factors/star.py:2', 'from math import *'),
+        ),
+        (
+            'cycle_rejected',
+            {
+                'ca.py': 'from factors.cb import b\ndef a(): return 1\n',
+                'cb.py': 'from factors.ca import a\ndef b(): return 2\n',
+            },
+            'from factors.ca import a\n',
+            ('factor_dependency_cycle:', 'factors/ca.py'),
+        ),
+        (
+            'bare_factor_module_ref_rejected',
+            {'mod.py': 'def compute(x): return x + 1\n'},
+            'import factors.mod as mh\ndef leak(): return mh\n',
+            ('factor_dependency_module_ref_unsupported:', '<root>:2'),
+        ),
+    ],
+)
+def test_inliner_rejects_binding_conflicts_wildcards_and_cycles(tmp_path, case_id, files, root_src, expected_fragments):
+    """NERE-3892 (#31 + D5=A, Spec-First #1/#3, I5): fail closed with exact module:line diagnostics before flattening."""
+    fdir = tmp_path / 'factors'
+    fdir.mkdir()
+    for name, body in files.items():
+        path = fdir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding='utf-8')
+    included: set[str] = set()
+    with pytest.raises(ValueError) as exc_info:
+        inline_factors_imports(root_src, tmp_path, included)
+    msg = str(exc_info.value)
+    for fragment in expected_fragments:
+        assert fragment in msg, f'{case_id}: missing {fragment!r} in {msg!r}'
+    assert included == set(), f'{case_id}: included_paths must stay untouched on failure'
+
+
+def test_inliner_deduplicates_identical_imports_and_preserves_i5_parity(tmp_path):
+    """NERE-3892 (Spec-First #2, I5): identical import origins merge cleanly and match source execution."""
+    from targets.jq_cloud._build.import_inliner import _dependency_module_bindings
+
+    fdir = tmp_path / 'factors'
+    pkg = fdir / 'pkg'
+    pkg.mkdir(parents=True)
+    (fdir / 'one.py').write_text(
+        'from __future__ import annotations\n'
+        'from math import floor as op\n'
+        'import urllib.parse\n'
+        'def f1(x: float) -> tuple[int, str]:\n'
+        '    return op(x), urllib.parse.quote("a b")\n'
+        'if __name__ == "__main__":\n'
+        '    from math import *\n'
+        '    from factors.missing_dev_only import nope\n',
+        encoding='utf-8',
+    )
+    (fdir / 'two.py').write_text(
+        'from __future__ import annotations\n'
+        'from math import floor as op\n'
+        'import urllib.request\n'
+        'def f2(x: float) -> tuple[int, bool]:\n'
+        '    return op(x) + 10, hasattr(urllib.request, "Request")\n'
+        'if "__main__" == __name__:\n'
+        '    debug_only = 99\n'
+        'else:\n'
+        '    INLINED_FLAG = 7\n',
+        encoding='utf-8',
+    )
+    (pkg / '__init__.py').write_text('from .base import base_scale\n', encoding='utf-8')
+    (pkg / 'base.py').write_text('def base_scale(x): return x * 2\n', encoding='utf-8')
+    (pkg / 'mid.py').write_text(
+        'from .base import base_scale as bs\n'
+        'def mid_calc(x): return bs(x) + 3\n',
+        encoding='utf-8',
+    )
+    (fdir / 'mod_alias.py').write_text('def bump(x): return x + 5\n', encoding='utf-8')
+    source = (
+        'from __future__ import annotations\n'
+        'DOC = """\nfrom factors.never_exists import fake\n"""\n'
+        'import math, utils.dummy_strip, factors.mod_alias as ma\n'
+        'from factors.one import (\n    f1,\n)\n'
+        'from factors.two import f2, INLINED_FLAG\n'
+        'from factors.pkg.mid import mid_calc as mc\n'
+        'def run(x):\n'
+        '    return (f1(x), f2(x), mc(x), INLINED_FLAG, math.floor(x), ma.bump(x))\n'
+        'def shadowed(ma):\n'
+        '    return ma.bump(10)\n'
+    )
+    allowed = {str(p.resolve()) for p in (fdir / 'one.py', fdir / 'two.py', pkg / 'base.py', pkg / 'mid.py', fdir / 'mod_alias.py')}
+    out = inline_factors_imports(source, tmp_path, set(), allowed_paths=allowed)
+    assert out.startswith('from __future__ import annotations\n')
+    assert out.count('from __future__ import') == 1
+    assert out.count('from math import floor as op') == 1
+    assert 'utils.dummy_strip' not in out
+    assert 'debug_only' not in out
+    ns: dict = {}
+    exec(out, ns)
+    assert ns['run'](1.7) == ((1, 'a%20b'), (11, True), 6.4, 7, 1, 6.7)
+    assert ns['shadowed'](SimpleNamespace(bump=lambda v: v * 10)) == 100
+
+    bindings = _dependency_module_bindings(
+        'from math import floor as op\nimport urllib.parse\n'
+        'from utils.factor_base import FactorBase\n'
+        'if __name__ == "__main__":\n    main_only = 1\n'
+        'def helper(): return op(1.5)\n'
+    )
+    assert bindings == {'op', 'urllib', 'helper'}
+
+
+def test_factor_contract_alias_rewrite_is_scope_aware_and_bundle_i5_parity(tmp_path, monkeypatch):
+    """NERE-3892 (Spec-First #4, I5): scope-aware FactorContract rewrite preserves parameter/local/comprehension shadows end-to-end."""
+    from targets.jq_cloud._build.import_inliner import strip_package_imports
+
+    source_file = tmp_path / 'shadow_contract_factor.py'
+    source_file.write_text(
+        'from utils.factor_base import FactorBase\n'
+        'from utils.contracts.factor_contract import FactorContract as FC\n'
+        'from utils.contracts import factor_contract as mod\n'
+        '\n'
+        'def add_param(values, FC):\n'
+        '    return values + FC\n'
+        '\n'
+        'def add_local(values):\n'
+        '    FC = 2.0\n'
+        '    return values + FC\n'
+        '\n'
+        'def comp_sum():\n'
+        '    return sum([FC + 1 for FC in [1, 2]])\n'
+        '\n'
+        'def default_is_contract(FC=FC):\n'
+        '    return FC\n'
+        '\n'
+        'def mod_shadow(mod):\n'
+        '    return mod.FactorContract\n'
+        '\n'
+        'class ShadowContractFactor(FactorBase):\n'
+        '    FACTOR_CONTRACT = FC(3, required_fields=("close",))\n'
+        '    ALT_CONTRACT = mod.FactorContract(3, required_fields=("close",))\n'
+        '    def calculate_factor(self, data):\n'
+        '        wide = data.pivot(index="date", columns="code", values="close")\n'
+        '        return add_param(add_local(wide), comp_sum())\n',
+        encoding='utf-8',
+    )
+    frame = pd.DataFrame({
+        'date': pd.date_range('2020-01-02', periods=3),
+        'code': ['DEMO.A'] * 3,
+        'close': [10.0, 12.0, 15.0],
+    })
+    src_spec = importlib.util.spec_from_file_location('src_shadow_contract', source_file)
+    src_mod = importlib.util.module_from_spec(src_spec)
+    src_spec.loader.exec_module(src_mod)
+    expected = src_mod.ShadowContractFactor.calculate_factor(None, frame)
+
+    stripped = strip_package_imports(source_file.read_text(encoding='utf-8'))
+    assert 'return values + FC' in stripped
+    assert 'return mod.FactorContract' in stripped
+    assert 'FACTOR_CONTRACT = FactorContract(3' in stripped
+    assert 'ALT_CONTRACT = FactorContract(3' in stripped
+    assert 'def default_is_contract(FC=FactorContract):' in stripped
+
+    out = tmp_path / 'shadow_bundle.py'
+    assert builder.build_jq_strategy_main([
+        '--public', '--factor-files', str(source_file), '--single-file', '--out', str(out),
+    ]) == 0
+    import sys
+    for name in ('factor_base', 'utils.factor_base', 'jq_adapter', 'utils.jq_adapter'):
+        monkeypatch.setitem(sys.modules, name, sys.modules.get(name))
+    out_spec = importlib.util.spec_from_file_location('bundle_shadow_contract', out)
+    out_mod = importlib.util.module_from_spec(out_spec)
+    out_spec.loader.exec_module(out_mod)
+    actual = out_mod.ShadowContractFactor.calculate_factor(None, frame)
+    pd.testing.assert_frame_equal(actual, expected)
+    assert out_mod.ShadowContractFactor_default_is_contract() is out_mod.FactorContract
+    assert out_mod.ShadowContractFactor_mod_shadow(SimpleNamespace(FactorContract=77)) == 77
+
