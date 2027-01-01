@@ -1327,6 +1327,33 @@ def test_explicit_yaml_requirements_rejects_empty_entries_and_blank_fields(
             ('factor_dependency_binding_conflict: pd', 'factors/bad.py:1', '<bundle_reserved>:0'),
         ),
         (
+            'p1_3_nested_global_import_conflict',
+            {
+                'mod_a.py': 'from math import floor as op\n',
+                'mod_b.py': 'def configure():\n    global op\n    from math import ceil as op\n',
+            },
+            'from factors import mod_a\nfrom factors import mod_b\ndef run():\n    mod_b.configure()\n    return op(1.2)\n',
+            ('factor_dependency_binding_conflict: op', 'factors/mod_a.py:1', 'factors/mod_b.py:3'),
+        ),
+        (
+            'p1_4_reserved_strategy_entry_initialize',
+            {},
+            'from math import floor as initialize\n',
+            ('factor_dependency_binding_conflict: initialize', '<root>:1', '<bundle_reserved>:0'),
+        ),
+        (
+            'p1_4_reserved_strategy_entry_handle_data',
+            {},
+            'from math import floor as handle_data\n',
+            ('factor_dependency_binding_conflict: handle_data', '<root>:1', '<bundle_reserved>:0'),
+        ),
+        (
+            'p1_4_reserved_bundle_global_pit_mode',
+            {},
+            'import math as PIT_MODE\n',
+            ('factor_dependency_binding_conflict: PIT_MODE', '<root>:1', '<bundle_reserved>:0'),
+        ),
+        (
             'factor_symbol_alias_conflict',
             {
                 'base.py': 'def a(): return 1\ndef b(): return 2\n',
@@ -1518,4 +1545,112 @@ def test_factor_contract_alias_rewrite_is_scope_aware_and_bundle_i5_parity(tmp_p
     pd.testing.assert_frame_equal(actual, expected)
     assert out_mod.ShadowContractFactor_default_is_contract() is out_mod.FactorContract
     assert out_mod.ShadowContractFactor_mod_shadow(SimpleNamespace(FactorContract=77)) == 77
+
+
+@pytest.mark.parametrize(
+    ('case_id', 'src', 'expected'),
+    [
+        (
+            'rebind_none',
+            'from math import floor as op\nop = None\nfrom math import floor as op\nresult = op(3.9)\n',
+            3,
+        ),
+        (
+            'del_reimport',
+            'from math import floor as op\ndel op\nfrom math import floor as op\nresult = op(4.9)\n',
+            4,
+        ),
+        (
+            'global_wipe_reimport',
+            'from math import floor as op\ndef wipe():\n    global op\n    op = None\nwipe()\nfrom math import floor as op\nresult = op(5.9)\n',
+            5,
+        ),
+    ],
+)
+def test_inliner_preserves_reimport_after_rebinding(tmp_path, case_id, src, expected):
+    """NERE-3892 Gate 1 R1 P1-1 (I5): deduplication invalidates mutated bindings so subsequent re-imports execute."""
+    out = inline_factors_imports(src, tmp_path, set())
+    ns: dict = {}
+    exec(out, ns)
+    assert ns['result'] == expected, case_id
+
+
+@pytest.mark.parametrize(
+    ('case_id', 'src', 'call_arg', 'expected'),
+    [
+        (
+            'module_alias_param_shadow',
+            'import factors.helper as alias\ndef run(bump):\n    return alias.bump(2)\n',
+            99,
+            3,
+        ),
+        (
+            'function_local_module_import',
+            'def run(bump):\n    import factors.helper as alias\n    return alias.bump(2)\n',
+            99,
+            3,
+        ),
+        (
+            'function_local_from_import_shadow',
+            'def run(bump):\n    from factors.helper import bump\n    return bump(2)\n',
+            99,
+            3,
+        ),
+        (
+            'function_local_from_alias_shadow',
+            'def run(bump):\n    from factors.helper import bump as b\n    return b(bump)\n',
+            10,
+            11,
+        ),
+    ],
+)
+def test_inliner_preserves_lexical_import_identity(tmp_path, case_id, src, call_arg, expected):
+    """NERE-3892 Gate 1 R1 P1-2 (I5): stripped factor-module aliases and local imports never get captured by shadowed parameters."""
+    (tmp_path / 'factors').mkdir()
+    (tmp_path / 'factors' / 'helper.py').write_text('def bump(x):\n    return x + 1\n', encoding='utf-8')
+    out = inline_factors_imports(src, tmp_path, set())
+    ns: dict = {}
+    exec(out, ns)
+    assert ns['run'](call_arg) == expected, case_id
+
+
+def test_strip_package_imports_preserves_factor_contract_when_target_name_shadowed(tmp_path, monkeypatch):
+    """NERE-3892 Gate 1 R1 P1-2 (I5): FactorContract alias survives parameter shadowing in standalone strip and full bundle build."""
+    from targets.jq_cloud._build.import_inliner import strip_package_imports
+
+    src = (
+        'from utils.contracts.factor_contract import FactorContract as FC\n'
+        'def run(FactorContract):\n'
+        '    return FC(5)\n'
+    )
+    ns = {'FactorContract': lambda n: f'runtime-contract-{n}'}
+    exec(strip_package_imports(src), ns)
+    assert ns['run'](lambda n: 'shadowed') == 'runtime-contract-5'
+
+    factor_file = tmp_path / 'fc_shadow_target.py'
+    factor_file.write_text(
+        'from utils.factor_base import FactorBase\n'
+        'from utils.contracts.factor_contract import FactorContract as FC\n'
+        'class ShadowTargetFactor(FactorBase):\n'
+        '    FACTOR_CONTRACT = FC(5, required_fields=("close",))\n'
+        '    def make_contract(self, FactorContract):\n'
+        '        return FC(lookback_sessions=5, required_fields=("close",))\n'
+        '    def calculate_factor(self, data):\n'
+        '        return data.pivot(index="date", columns="code", values="close")\n',
+        encoding='utf-8',
+    )
+    out = tmp_path / 'fc_shadow_bundle.py'
+    assert builder.build_jq_strategy_main([
+        '--public', '--factor-files', str(factor_file), '--single-file', '--out', str(out),
+    ]) == 0
+    import sys
+    for name in ('factor_base', 'utils.factor_base', 'jq_adapter', 'utils.jq_adapter'):
+        monkeypatch.setitem(sys.modules, name, sys.modules.get(name))
+    spec = importlib.util.spec_from_file_location('bundle_fc_shadow_target', out)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    inst = object.__new__(mod.ShadowTargetFactor)
+    built = inst.make_contract(lambda **kw: 'shadowed')
+    assert built.lookback_sessions == 5
+
 
