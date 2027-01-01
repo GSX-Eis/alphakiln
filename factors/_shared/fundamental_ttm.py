@@ -175,7 +175,7 @@ def _eval_period_operation(valid_values: dict[_PeriodKey, float], latest: _Perio
 
 
 class _PitScanState:
-    """Per-instrument O(P) incremental state with O(1) scalar frontier and lazy max-heap fallback on NaN rollback."""
+    """Per-instrument O(P) incremental state with O(1) scalar frontier and lazy deferred max-heap fallback on NaN rollback."""
 
     def __init__(self, operation: str) -> None:
         self.operation = operation
@@ -185,6 +185,7 @@ class _PitScanState:
         self.latest_dirty: bool = False
         self.max_heap: list[_PeriodKey] | None = None
         self.in_heap: set[_PeriodKey] = set()
+        self.pending_heap: list[_PeriodKey] = []
         self.sq_cache: dict[_PeriodKey, float] = {}
         self.yoy_cache: dict[_PeriodKey, float] = {}
         self.ttm_cache: dict[_PeriodKey, float] = {}
@@ -241,7 +242,7 @@ class _PitScanState:
                 self.latest = period
             if self.max_heap is not None and period not in self.in_heap:
                 self.in_heap.add(period)
-                heapq.heappush(self.max_heap, (-period[0], -period[1], -period[2]))
+                self.pending_heap.append(period)
         else:
             self.valid_values.pop(period, None)
             if period == self.latest:
@@ -258,11 +259,20 @@ class _PitScanState:
                 self.latest = None
                 self.max_heap = None
                 self.in_heap.clear()
+                self.pending_heap.clear()
             else:
                 if self.max_heap is None:
                     self.max_heap = [(-y, -m, -d) for y, m, d in self.valid_values]
                     heapq.heapify(self.max_heap)
                     self.in_heap = set(self.valid_values)
+                    self.pending_heap.clear()
+                elif self.pending_heap:
+                    for p in self.pending_heap:
+                        if p in self.valid_values:
+                            heapq.heappush(self.max_heap, (-p[0], -p[1], -p[2]))
+                        else:
+                            self.in_heap.discard(p)
+                    self.pending_heap.clear()
                 while self.max_heap:
                     ny, nm, nd = self.max_heap[0]
                     cand = (-ny, -nm, -nd)
@@ -330,7 +340,14 @@ def scan(
     revision_columns: Sequence[str] = ('pub_date', 'announced_at_utc', 'data_version', 'source'),
     timezone: str = 'Asia/Shanghai',
 ) -> pd.Series:
-    """Single-instrument O(E+T) PIT financial event scanner supporting single_quarter, cumulative, yoy, and ttm."""
+    """Single-instrument PIT financial event scanner supporting single_quarter, cumulative, yoy, and ttm.
+
+    Complexity (with ``P`` distinct report periods):
+    - Ordered events and ordered cutoffs: ``O(E + T)`` on the regular path and after recovery from
+      occasional ``NaN`` rollbacks (lazy deferred heap flush).
+    - Adversarial repeated ``NaN`` rollbacks of the current latest period: amortized ``O(E log P + T)``.
+    - Unsorted events or cutoffs: ``O(E log E + T log T)``.
+    """
     _validate_operation(operation)
     cutoff_idx, cutoff_ns = _normalize_cutoffs(cutoffs)
     _validate_single_instrument(events, key_col)
