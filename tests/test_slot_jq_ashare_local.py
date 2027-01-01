@@ -1606,3 +1606,244 @@ def test_aux_published_clock_delegates_to_pit_manifest(connection, col_type, pub
     out = AShareAuxFeatures(connection, None).read_aux_features(grid, features=['earnings_forecast_events.forecast'])
     assert not out.empty
     assert out['available_at_utc'].iloc[0] == pd.Timestamp(expected_utc)
+
+
+@pytest.fixture(scope='module')
+def _ashare_jan2026_calendar():
+    from utils.session_calendar import SessionCalendar
+
+    return SessionCalendar.from_pmc('2026-01-06', '2026-01-08', template_calendar='XSHG')
+
+
+@pytest.mark.parametrize(
+    ('base_paused', 'all_a', 'regime', 'exp_known', 'exp_halted', 'exp_trade'),
+    [
+        (None, False, 'absent', True, False, True),
+        (None, 'absent', False, True, False, True),
+        (None, False, True, True, True, False),
+        (None, True, False, True, False, True),
+        (None, False, None, True, False, True),
+        (True, False, None, True, False, True),
+        (False, True, None, True, True, False),
+        (None, 'absent', 'absent', False, False, False),
+        (None, None, None, False, False, False),
+        (float('nan'), False, 'absent', True, False, True),
+        (float('nan'), 'absent', 'absent', False, False, False),
+    ],
+    ids=[
+        'null-base_all-a-false',
+        'null-base_regime-false',
+        'null-base_all-a-false_regime-true',
+        'null-base_all-a-true_regime-false',
+        'null-base_all-a-false_regime-null',
+        'true-base_all-a-false_regime-null',
+        'false-base_all-a-true_regime-null',
+        'all-unknown-absent',
+        'all-unknown-null',
+        'nan-double-base_all-a-false',
+        'nan-double-base_unknown',
+    ],
+)
+def test_microstructure_tri_state_pause_override_parity_i6(
+    _ashare_jan2026_calendar, base_paused, all_a, regime, exp_known, exp_halted, exp_trade,
+):
+    """NERE-3882 (I6): tri-state pause precedence matches across batch, tradability_mask, and slot_provider fallback."""
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+
+    day = '2026-01-06'
+    use_double_paused = isinstance(base_paused, float)
+    with duckdb.connect(':memory:') as conn:
+        declare_market_db(conn, 'cn_equity')
+        p_col_type = 'DOUBLE' if use_double_paused else 'BOOLEAN'
+        conn.execute(
+            f'CREATE TABLE price_data_daily (stock_code VARCHAR, date DATE, open DOUBLE, high DOUBLE, '
+            f'low DOUBLE, close DOUBLE, volume DOUBLE, money DOUBLE, factor DOUBLE, '
+            f'high_limit DOUBLE, low_limit DOUBLE, paused {p_col_type})'
+        )
+        conn.execute(
+            "INSERT INTO price_data_daily VALUES ('A', DATE '2026-01-06', 10.0, 10.5, 9.5, 10.0, "
+            '100.0, 1000.0, 1.0, 11.0, 9.0, ?)',
+            [base_paused],
+        )
+        if all_a != 'absent':
+            conn.execute('CREATE TABLE all_a_paused_daily (stock_code VARCHAR, date DATE, paused BOOLEAN)')
+            conn.execute("INSERT INTO all_a_paused_daily VALUES ('A', DATE '2026-01-06', ?)", [all_a])
+        if regime != 'absent':
+            conn.execute('CREATE TABLE regime_all_a_paused_daily_v1 (stock_code VARCHAR, date DATE, paused BOOLEAN)')
+            conn.execute("INSERT INTO regime_all_a_paused_daily_v1 VALUES ('A', DATE '2026-01-06', ?)", [regime])
+
+        slot = build_jq_ashare_local(conn, start=day, end=day, calendar=_ashare_jan2026_calendar)
+        tbl = slot.microstructure.daily_tradability_table([day], ['A'], execution_price_field='close')
+        assert tbl is not None
+        assert bool(tbl['paused_known'][0, 0]) is exp_known
+        assert bool(tbl['halted'][0, 0]) is exp_halted
+        assert bool(tbl['buy_ok'][0, 0]) is exp_trade
+        assert bool(tbl['sell_ok'][0, 0]) is exp_trade
+        assert bool(tbl['hold_ok'][0, 0]) is True
+
+        grid = slot.calendar.bar_grid('1d', day, day)
+        assert bool(slot.microstructure.tradability_mask(grid.assign(side='buy'), instrument_id='A').iloc[0]) is exp_trade
+        assert bool(slot.microstructure.tradability_mask(grid.assign(side='sell'), instrument_id='A').iloc[0]) is exp_trade
+
+        batch_p = SlotDataProvider(slot=slot, frequency='1d')
+        fb_slot = build_jq_ashare_local(conn, start=day, end=day, calendar=_ashare_jan2026_calendar)
+        fb_slot.bar_feed.read_execution_bars = fb_slot.bar_feed.read_execution_bars
+        fb_p = SlotDataProvider(slot=fb_slot, frequency='1d')
+        expected_list = ['A'] if exp_trade else []
+        for side in ('buy', 'sell', 'both'):
+            assert batch_p.filter_tradeable_stocks(day, ['A'], side=side, execution_price_field='close') == expected_list
+            assert fb_p.filter_tradeable_stocks(day, ['A'], side=side, execution_price_field='close') == expected_list
+        assert batch_p.filter_tradeable_stocks(day, ['A'], side='hold', execution_price_field='close') == ['A']
+        assert fb_p.filter_tradeable_stocks(day, ['A'], side='hold', execution_price_field='close') == ['A']
+
+
+@pytest.mark.parametrize(
+    ('hi_limit', 'lo_limit', 'exp_ok'),
+    [
+        (11.0, 9.0, True),
+        (None, 9.0, False),
+        (11.0, None, False),
+        (None, None, False),
+        (float('nan'), 9.0, False),
+        (11.0, float('nan'), False),
+        (float('inf'), 9.0, False),
+        (11.0, float('-inf'), False),
+        (float('inf'), float('-inf'), False),
+    ],
+    ids=['finite', 'hi-null', 'lo-null', 'both-null', 'hi-nan', 'lo-nan', 'hi-inf', 'lo-neginf', 'both-inf'],
+)
+def test_microstructure_missing_or_nonfinite_limits_fail_closed_d7a_i6(
+    _ashare_jan2026_calendar, hi_limit, lo_limit, exp_ok,
+):
+    """NERE-3882 (D7=A / I6): missing or non-finite limits fail closed across batch, point mask, fallback, and labels."""
+    from backtest_and_analysis.evaluation.labels import UnifiedReturnLabeler
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+
+    days = ['2026-01-06', '2026-01-07']
+    with duckdb.connect(':memory:') as conn:
+        declare_market_db(conn, 'cn_equity')
+        conn.execute(_DAILY_DDL)
+        conn.executemany(
+            'INSERT INTO price_data_daily VALUES (?, CAST(? AS DATE), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [
+                ('A', days[0], 10.0, 10.5, 9.5, 10.0, 100.0, 1000.0, 1.0, hi_limit, lo_limit, 0),
+                ('A', days[1], 10.2, 10.6, 9.8, 10.2, 100.0, 1020.0, 1.0, 11.0, 9.0, 0),
+                ('ST', days[0], 10.0, 10.5, 9.5, 10.0, 100.0, 1000.0, 1.0, 11.0, 9.0, 0),
+                ('NO_OPEN', days[0], float('nan'), 10.5, 9.5, 10.0, 100.0, 1000.0, 1.0, hi_limit, lo_limit, 0),
+            ],
+        )
+        conn.execute('CREATE TABLE historical_st_daily (stock_code VARCHAR, date DATE, is_st BOOLEAN)')
+        conn.execute("INSERT INTO historical_st_daily VALUES ('ST', DATE '2026-01-06', true)")
+
+        slot = build_jq_ashare_local(conn, start=days[0], end=days[-1], calendar=_ashare_jan2026_calendar)
+        tbl = slot.microstructure.daily_tradability_table(days, ['A', 'ST', 'NO_OPEN'], execution_price_field='close')
+        assert tbl is not None
+        assert bool(tbl['limits_ok'][0, 0]) is exp_ok
+        assert bool(tbl['buy_ok'][0, 0]) is exp_ok
+        assert bool(tbl['sell_ok'][0, 0]) is exp_ok
+        assert bool(tbl['hold_ok'][0, 0]) is exp_ok
+        # ST distinction preserved: buy blocked, sell exit allowed on finite limits.
+        assert bool(tbl['buy_ok'][0, 1]) is False and bool(tbl['sell_ok'][0, 1]) is True
+
+        grid0 = slot.calendar.bar_grid('1d', days[0], days[0])
+        for side in ('', 'buy', 'sell'):
+            assert bool(slot.microstructure.tradability_mask(grid0.assign(side=side), instrument_id='A').iloc[0]) is exp_ok
+        assert bool(slot.microstructure.tradability_mask(grid0.assign(side='sell'), instrument_id='ST', exclude_st=True).iloc[0]) is False
+        assert bool(slot.microstructure.tradability_mask(grid0.assign(side='sell'), instrument_id='ST', exclude_st=False).iloc[0]) is True
+
+        batch_p = SlotDataProvider(slot=slot, frequency='1d')
+        fb_slot = build_jq_ashare_local(conn, start=days[0], end=days[-1], calendar=_ashare_jan2026_calendar)
+        fb_slot.bar_feed.read_execution_bars = fb_slot.bar_feed.read_execution_bars
+        fb_p = SlotDataProvider(slot=fb_slot, frequency='1d')
+        raw_df = tag_price_scale(pd.DataFrame({'NO_OPEN': [10.0]}, index=[pd.Timestamp(days[0])]), PriceScale.RAW)
+        expected = ['A'] if exp_ok else []
+        expected_fb_px = ['NO_OPEN'] if exp_ok else []
+        for side in ('buy', 'sell', 'both', 'hold'):
+            assert batch_p.filter_tradeable_stocks(days[0], ['A'], side=side, execution_price_field='close') == expected
+            assert fb_p.filter_tradeable_stocks(days[0], ['A'], side=side, execution_price_field='close') == expected
+            assert batch_p.filter_tradeable_stocks(days[0], ['NO_OPEN'], side=side, exec_price_df=raw_df, execution_price_field='open') == expected_fb_px
+            assert fb_p.filter_tradeable_stocks(days[0], ['NO_OPEN'], side=side, exec_price_df=raw_df, execution_price_field='open') == expected_fb_px
+
+        # labels.py consumer compatibility: fail-closed when entry limits missing/non-finite.
+        labels = UnifiedReturnLabeler.from_slot(slot, apply_tradability_mask=True).label(
+            ['A'], '1d', start_date=days[0], end_date=days[-1], horizons=(1,), entry_offset_bars=0,
+        )
+        assert labels.iloc[0].status == ('valid' if exp_ok else 'excluded')
+        assert labels.iloc[0].exclusion_reason == (None if exp_ok else 'entry_not_tradable')
+
+
+def test_microstructure_one_word_board_t_plus_one_scale_and_prefix_invariance_i1_i2_i6_i7(_ashare_jan2026_calendar):
+    """NERE-3882 (I1/I2/I6/I7): one-word board, T+1, RAW scale invariance, prefix invariance, and holiday calendar."""
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+
+    days = ['2026-01-06', '2026-01-07', '2026-01-08']
+    stocks = ['NORM', 'FLAT', 'NULL_SUPP']
+
+    def _snapshot(conn, prefix_end: str, *, check_holiday: bool = False):
+        slot = build_jq_ashare_local(conn, start=days[0], end=prefix_end, calendar=_ashare_jan2026_calendar)
+        fb_slot = build_jq_ashare_local(conn, start=days[0], end=prefix_end, calendar=_ashare_jan2026_calendar)
+        fb_slot.bar_feed.read_execution_bars = fb_slot.bar_feed.read_execution_bars
+        bp, fp = SlotDataProvider(slot=slot, frequency='1d'), SlotDataProvider(slot=fb_slot, frequency='1d')
+        eval_days = [d for d in days if d <= prefix_end]
+        tbl = slot.microstructure.daily_tradability_table(eval_days, stocks, execution_price_field='close')
+        assert tbl is not None
+        out = {
+            'table': {k: tbl[k].tolist() for k in ('buy_ok', 'sell_ok', 'both_ok', 'hold_ok', 'limits_ok', 'paused_known', 'halted')},
+            'mask': {},
+            'provider': {},
+        }
+        grid = slot.calendar.bar_grid('1d', eval_days[0], eval_days[-1])
+        for s in stocks:
+            for side in ('buy', 'sell'):
+                out['mask'][(s, side)] = slot.microstructure.tradability_mask(grid.assign(side=side), instrument_id=s).tolist()
+        out['mask'][('NORM', 't1_same')] = slot.microstructure.tradability_mask(
+            grid.assign(side='sell', entry_session_id=grid.session_id), instrument_id='NORM',
+        ).tolist()
+        out['mask'][('NORM', 't1_prev')] = slot.microstructure.tradability_mask(
+            grid.assign(side='sell', entry_session_id='2026-01-05'), instrument_id='NORM',
+        ).tolist()
+        probe_days = [eval_days[0], eval_days[-1]] if len(eval_days) > 1 else eval_days
+        for d in probe_days:
+            for side in ('buy', 'sell'):
+                b_got = bp.filter_tradeable_stocks(d, stocks, side=side, execution_price_field='close')
+                f_got = fp.filter_tradeable_stocks(d, stocks, side=side, execution_price_field='close')
+                assert b_got == f_got, (d, side, b_got, f_got)
+                out['provider'][(d, side)] = b_got
+        if check_holiday:
+            assert bp.filter_tradeable_stocks('2026-01-01', stocks, side='buy', execution_price_field='close') == []
+            assert fp.filter_tradeable_stocks('2026-01-01', stocks, side='buy', execution_price_field='close') == []
+        return out
+
+    snapshots = {}
+    for k in (0.1, 3.7, 100.0):
+        rows = []
+        for d in days:
+            rows.append(('NORM', d, 10.0 * k, 10.5 * k, 9.5 * k, 10.0 * k, 100.0 / k, 1000.0, 1.0, 11.0 * k, 9.0 * k, 0))
+            rows.append(('FLAT', d, 10.0 * k, 10.0 * k, 10.0 * k, 10.0 * k, 100.0 / k, 1000.0, 1.0, 10.0 * k, 10.0 * k, 0))
+            rows.append(('NULL_SUPP', d, 10.0 * k, 10.5 * k, 9.5 * k, 10.0 * k, 100.0 / k, 1000.0, 1.0, 11.0 * k, 9.0 * k, None))
+        with duckdb.connect(':memory:') as conn:
+            declare_market_db(conn, 'cn_equity')
+            conn.execute(_DAILY_DDL)
+            conn.executemany('INSERT INTO price_data_daily VALUES (?, CAST(? AS DATE), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', rows)
+            conn.execute('CREATE TABLE all_a_paused_daily (stock_code VARCHAR, date DATE, paused BOOLEAN)')
+            conn.execute("INSERT INTO all_a_paused_daily VALUES ('NULL_SUPP', DATE '2026-01-06', false), ('NULL_SUPP', DATE '2026-01-07', false)")
+            snapshots[k] = _snapshot(conn, days[-1], check_holiday=(k == 0.1))
+            if k == 0.1:
+                prefix_before = _snapshot(conn, '2026-01-07')
+                conn.execute("UPDATE price_data_daily SET high_limit=CAST('inf' AS DOUBLE), paused=1 WHERE date = DATE '2026-01-08'")
+                conn.execute("INSERT INTO all_a_paused_daily VALUES ('NORM', DATE '2026-01-08', true)")
+                conn.execute('CREATE TABLE regime_all_a_paused_daily_v1 (stock_code VARCHAR, date DATE, paused BOOLEAN)')
+                conn.execute("INSERT INTO regime_all_a_paused_daily_v1 VALUES ('NULL_SUPP', DATE '2026-01-08', false)")
+                prefix_after = _snapshot(conn, '2026-01-07')
+                assert prefix_after == prefix_before
+
+    assert snapshots[0.1] == snapshots[3.7] == snapshots[100.0]
+    snap = snapshots[0.1]
+    assert snap['provider'][('2026-01-06', 'buy')] == ['NORM', 'NULL_SUPP']
+    assert snap['provider'][('2026-01-06', 'sell')] == ['NORM', 'NULL_SUPP']
+    assert snap['provider'][('2026-01-08', 'buy')] == ['NORM']
+    assert snap['provider'][('2026-01-08', 'sell')] == ['NORM']
+    assert snap['mask'][('FLAT', 'buy')] == [False, False, False]
+    assert snap['mask'][('FLAT', 'sell')] == [False, False, False]
+    assert snap['mask'][('NORM', 't1_same')] == [False, False, False]
+    assert snap['mask'][('NORM', 't1_prev')] == [True, True, True]
