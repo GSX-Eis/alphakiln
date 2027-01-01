@@ -98,6 +98,31 @@ def test_c1_i1_ttm_revision_sequence_and_future_million_shock() -> None:
     assert out_orig.to_list() == [50.0, 55.0]
 
 
+@pytest.mark.parametrize('mixed_col', ['available_at_utc', 'report_date'])
+def test_c1_i1_mixed_date_formats_preserve_visible_prefix(mixed_col: str) -> None:
+    events = pd.DataFrame(
+        {
+            'report_date': ['2025-06-30', '2025-03-31'],
+            'available_at_utc': pd.to_datetime(['2025-07-01', '2025-04-01'], utc=True),
+            'metric': [99.0, 10.0],
+        }
+    )
+    if mixed_col == 'available_at_utc':
+        events[mixed_col] = ['2025-07-01T00:00:00Z', '2025-04-01 00:00:00+00:00']
+    else:
+        events[mixed_col] = ['2025-06-30 00:00:00', '2025-03-31']
+    cutoff = [pd.Timestamp('2025-05-01T00:00:00Z')]
+    prefix = scan(events.iloc[1:], cutoff, 'metric', 'cumulative')
+    assert prefix.tolist() == [10.0]
+    pd.testing.assert_series_equal(
+        scan(events, cutoff, 'metric', 'cumulative'),
+        prefix,
+        check_exact=True,
+    )
+    assert scan_reference_as_of(events.iloc[1:], as_of_utc=cutoff[0], value_col='metric', operation='cumulative') == 10.0
+    assert scan_reference_as_of(events, as_of_utc=cutoff[0], value_col='metric', operation='cumulative') == 10.0
+
+
 # ---------------------------------------------------------------------------
 # C2: I1 Older-Period Revision Local Refresh (Q2 2025 / FY 2024 / Q3 2024 / Q2 2024)
 # ---------------------------------------------------------------------------
@@ -238,6 +263,20 @@ def test_c3_ttm_matches_compute_pit_ttm_panel_and_yoy_zero_negative_base() -> No
     np.testing.assert_allclose(ttm_scan.to_numpy(), ttm_panel.to_numpy(), rtol=0.0, atol=1e-12)
 
 
+def test_c3_reference_ignores_duplicate_row_labels() -> None:
+    events = pd.DataFrame(
+        {
+            'report_date': [date(2025, 3, 31), date(2025, 6, 30)],
+            'available_at_utc': pd.to_datetime(['2025-04-01', '2025-07-01'], utc=True),
+            'metric': [10.0, 99.0],
+        },
+        index=[7, 7],
+    )
+    cutoff = pd.Timestamp('2025-05-01T00:00:00Z')
+    assert scan_reference_as_of(events, as_of_utc=cutoff, value_col='metric', operation='cumulative') == 10.0
+    assert scan(events, [cutoff], 'metric', 'cumulative').tolist() == [10.0]
+
+
 # ---------------------------------------------------------------------------
 # C4: I2 Published Clock (Friday pub_date, announced_at_utc precedence) + Dual Constraint
 # ---------------------------------------------------------------------------
@@ -300,6 +339,34 @@ def test_c4_i2_published_clock_announced_precedence_and_dual_causality() -> None
     assert np.isnan(out_dual.iloc[0])
     assert np.isnan(out_dual.iloc[1])
     assert out_dual.iloc[2] == pytest.approx(55.0)
+
+
+def test_c4_midnight_fold_preserves_visibility_boundary() -> None:
+    # America/Havana fall-back fold at 2025-11-02 00:00 (first valid UTC instant is 04:00Z)
+    # and spring-forward gap at 2025-03-09 00:00 (first valid UTC instant is 05:00Z).
+    events = pd.DataFrame(
+        {
+            'report_date': [date(2025, 11, 2)],
+            'available_at_utc': [pd.Timestamp('2025-11-01T00:00:00Z')],
+            'metric': [10.0],
+        }
+    )
+    cutoffs = pd.to_datetime(['2025-11-02T03:59:59Z', '2025-11-02T04:00:00Z'])
+    kwargs = {'timezone': 'America/Havana'}
+    assert scan(events, cutoffs[:1], 'metric', 'cumulative', **kwargs).isna().all()
+    got = _assert_matches_reference(events, cutoffs, value_col='metric', operation='cumulative', **kwargs)
+    np.testing.assert_allclose(got.to_numpy(), [np.nan, 10.0], equal_nan=True)
+
+    spring_events = pd.DataFrame(
+        {
+            'report_date': [date(2025, 3, 9)],
+            'available_at_utc': [pd.Timestamp('2025-03-08T00:00:00Z')],
+            'metric': [20.0],
+        }
+    )
+    spring_cutoffs = pd.to_datetime(['2025-03-09T04:59:59Z', '2025-03-09T05:00:00Z'])
+    got_spring = _assert_matches_reference(spring_events, spring_cutoffs, value_col='metric', operation='cumulative', **kwargs)
+    np.testing.assert_allclose(got_spring.to_numpy(), [np.nan, 20.0], equal_nan=True)
 
 
 # ---------------------------------------------------------------------------
@@ -404,6 +471,17 @@ def test_c5_exact_duplicate_and_fail_closed_input_validation() -> None:
     assert empty_named.empty and empty_named.dtype == float and empty_named.index.name == 'custom_ts'
 
 
+@pytest.mark.parametrize('as_index', [False, True])
+def test_c5_rejects_non_utc_cutoffs(as_index: bool) -> None:
+    cutoffs: list[pd.Timestamp] | pd.DatetimeIndex = [pd.Timestamp('2025-05-01T08:00:00+08:00')]
+    if as_index:
+        cutoffs = pd.DatetimeIndex(cutoffs)
+    with pytest.raises(ValueError, match='UTC'):
+        scan(pd.DataFrame(), cutoffs, 'metric', 'cumulative')
+    with pytest.raises(ValueError, match='UTC'):
+        scan_reference_as_of(pd.DataFrame(), as_of_utc=pd.Timestamp('2025-05-01T08:00:00+08:00'), value_col='metric', operation='cumulative')
+
+
 # ---------------------------------------------------------------------------
 # C6: O(E+T) 20-Year Scaling & Performance Verification (80 quarters + revisions, ~5,000 cutoffs)
 # ---------------------------------------------------------------------------
@@ -438,3 +516,34 @@ def test_c6_20y_5000_cutoffs_scaling_and_sampled_parity() -> None:
                 assert np.isnan(val)
             else:
                 assert val == pytest.approx(ref, rel=0.0, abs=1e-12)
+
+
+def test_c6_ordered_input_skips_event_sort_and_uses_linear_period_frontier(monkeypatch: pytest.MonkeyPatch) -> None:
+    from factors._shared.fundamental_ttm import _PitScanState
+
+    cutoffs = pd.date_range('2025-04-01', periods=3, tz='UTC')
+    events = pd.DataFrame(
+        {
+            'report_date': cutoffs.date,
+            'available_at_utc': cutoffs,
+            'metric': [1.0, 2.0, 3.0],
+        }
+    )
+
+    def reject_sort(*args, **kwargs):
+        pytest.fail('ordered events must take the no-sort scan path')
+
+    monkeypatch.setattr(pd.DataFrame, 'sort_values', reject_sort)
+    assert scan(events, cutoffs, 'metric', 'cumulative').tolist() == [1.0, 2.0, 3.0]
+
+    # Increasing periods must stay strictly on the O(1) monotone stack (zero heap operations).
+    state = _PitScanState('cumulative')
+    for idx in range(512):
+        y, q = divmod(idx, 4)
+        m, d = ((3, 31), (6, 30), (9, 30), (12, 31))[q]
+        state.apply((2000 + y, m, d), (idx,), float(idx + 1))
+    assert not state.fallback_heap and len(state.max_stack) == 512
+    assert state.current_value() == 512.0
+    # Rolling back latest to NaN pops in O(1) amortized.
+    state.apply((2000 + 511 // 4, 12, 31), (9999,), float('nan'))
+    assert state.current_value() == 511.0

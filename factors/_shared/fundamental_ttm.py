@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta, timezone as dt_timezone
 import heapq
 import math
 
@@ -14,6 +14,7 @@ from utils.slots.pit_manifest import compute_pit_available_at_utc, restore_pit_r
 
 _VALID_PERIOD_KINDS = frozenset({'ytd_cumulative', 'point'})
 _VALID_SCAN_OPERATIONS = frozenset({'single_quarter', 'cumulative', 'yoy', 'ttm'})
+_UTC_TZ_KEYS = frozenset({'UTC', 'ETC/UTC', 'GMT', 'ETC/GMT', 'UTC+00:00'})
 _QUARTER_END_PREV: dict[tuple[int, int], tuple[int, int] | None] = {
     (3, 31): None,
     (6, 30): (3, 31),
@@ -29,10 +30,40 @@ _QUARTER_END_NEXT: dict[tuple[int, int], tuple[int, int] | None] = {
 _PeriodKey = tuple[int, int, int]
 
 
+def _parse_utc_series(values: pd.Series) -> pd.Series:
+    if pd.api.types.is_datetime64_any_dtype(values.dtype):
+        parsed = values.dt.tz_localize('UTC') if values.dt.tz is None else values.dt.tz_convert('UTC')
+        return parsed.astype('datetime64[ns, UTC]')
+    return pd.to_datetime(values, format='mixed', utc=True, errors='coerce').astype('datetime64[ns, UTC]')
+
+
+def _parse_report_dates(values: pd.Series) -> pd.Series:
+    if pd.api.types.is_datetime64_any_dtype(values.dtype):
+        return values.dt.normalize()
+    return pd.to_datetime(values, format='mixed', errors='coerce').dt.normalize()
+
+
+def _is_utc_tz(tz: object) -> bool:
+    if tz is None:
+        return False
+    if tz is dt_timezone.utc:
+        return True
+    key = getattr(tz, 'key', None) or getattr(tz, 'zone', None)
+    if key is not None:
+        return str(key).upper() in _UTC_TZ_KEYS
+    ref_winter, ref_summer = datetime(2025, 1, 1), datetime(2025, 7, 1)
+    return (
+        tz.utcoffset(ref_winter) == timedelta(0)
+        and tz.utcoffset(ref_summer) == timedelta(0)
+        and tz.dst(ref_winter) in (None, timedelta(0))
+        and tz.dst(ref_summer) in (None, timedelta(0))
+    )
+
+
 def _ensure_available(events: pd.DataFrame, *, available_col: str, pub_col: str, announced_col: str, timezone: str) -> pd.DataFrame:
     out = events.copy()
     if available_col in out.columns:
-        out[available_col] = pd.to_datetime(out[available_col], utc=True, errors='coerce').astype('datetime64[ns, UTC]')
+        out[available_col] = _parse_utc_series(out[available_col])
         return out
     if pub_col not in out.columns:
         raise ValueError(f'events must contain {available_col!r} or {pub_col!r}')
@@ -57,9 +88,11 @@ def _normalize_cutoffs(cutoffs: Sequence[pd.Timestamp | datetime] | pd.DatetimeI
     idx_name = orig_name if orig_name is not None else 'timestamp_utc'
     if isinstance(cutoffs, pd.DatetimeIndex):
         if len(cutoffs) == 0:
+            if cutoffs.tz is not None and not _is_utc_tz(cutoffs.tz):
+                raise ValueError('cutoffs must be timezone-aware UTC timestamps')
             empty_idx = pd.DatetimeIndex([], tz='UTC', name=idx_name).astype('datetime64[ns, UTC]')
             return empty_idx, empty_idx.asi8
-        if cutoffs.tz is None:
+        if not _is_utc_tz(cutoffs.tz):
             raise ValueError('cutoffs must be timezone-aware UTC timestamps')
         if cutoffs.isna().any():
             raise ValueError('cutoffs must not contain NaT')
@@ -72,7 +105,7 @@ def _normalize_cutoffs(cutoffs: Sequence[pd.Timestamp | datetime] | pd.DatetimeI
     converted: list[pd.Timestamp] = []
     for raw in items:
         ts = pd.Timestamp(raw)
-        if pd.isna(ts) or ts.tzinfo is None:
+        if pd.isna(ts) or not _is_utc_tz(ts.tzinfo):
             raise ValueError('cutoffs must be timezone-aware UTC timestamps')
         converted.append(ts.tz_convert('UTC'))
     utc_idx = pd.DatetimeIndex(converted, name=idx_name).astype('datetime64[ns, UTC]')
@@ -130,16 +163,20 @@ def _eval_period_operation(valid_values: dict[_PeriodKey, float], latest: _Perio
 
 
 class _PitScanState:
-    """Per-instrument O(P) incremental state with O(1) local neighbor refresh on revisions."""
+    """Per-instrument O(P) incremental state with O(1) ordered advance/rollback and local neighbor refresh."""
 
-    __slots__ = ('operation', 'valid_values', 'latest_rev', 'max_heap', 'in_heap', 'sq_cache', 'yoy_cache', 'ttm_cache')
+    __slots__ = (
+        'operation', 'valid_values', 'latest_rev', 'max_stack', 'fallback_heap', 'in_frontier',
+        'sq_cache', 'yoy_cache', 'ttm_cache',
+    )
 
     def __init__(self, operation: str) -> None:
         self.operation = operation
         self.valid_values: dict[_PeriodKey, float] = {}
         self.latest_rev: dict[_PeriodKey, tuple[tuple[object, ...], float]] = {}
-        self.max_heap: list[_PeriodKey] = []
-        self.in_heap: set[_PeriodKey] = set()
+        self.max_stack: list[_PeriodKey] = []
+        self.fallback_heap: list[_PeriodKey] = []
+        self.in_frontier: set[_PeriodKey] = set()
         self.sq_cache: dict[_PeriodKey, float] = {}
         self.yoy_cache: dict[_PeriodKey, float] = {}
         self.ttm_cache: dict[_PeriodKey, float] = {}
@@ -192,9 +229,12 @@ class _PitScanState:
         self.latest_rev[period] = (rev_key, val)
         if math.isfinite(val):
             self.valid_values[period] = val
-            if period not in self.in_heap:
-                self.in_heap.add(period)
-                heapq.heappush(self.max_heap, (-period[0], -period[1], -period[2]))
+            if period not in self.in_frontier:
+                self.in_frontier.add(period)
+                if not self.max_stack or period > self.max_stack[-1]:
+                    self.max_stack.append(period)
+                else:
+                    heapq.heappush(self.fallback_heap, (-period[0], -period[1], -period[2]))
         else:
             self.valid_values.pop(period, None)
         if self.operation in ('single_quarter', 'yoy'):
@@ -203,20 +243,66 @@ class _PitScanState:
             self._refresh_ttm(period)
 
     def current_value(self) -> float:
-        while self.max_heap:
-            ny, nm, nd = self.max_heap[0]
+        while self.max_stack and self.max_stack[-1] not in self.valid_values:
+            self.in_frontier.discard(self.max_stack.pop())
+        while self.fallback_heap:
+            ny, nm, nd = self.fallback_heap[0]
             cand = (-ny, -nm, -nd)
             if cand in self.valid_values:
-                if self.operation == 'cumulative':
-                    return self.valid_values[cand]
-                if self.operation == 'single_quarter':
-                    return self.sq_cache.get(cand, math.nan)
-                if self.operation == 'yoy':
-                    return self.yoy_cache.get(cand, math.nan)
-                return self.ttm_cache.get(cand, math.nan)
-            heapq.heappop(self.max_heap)
-            self.in_heap.discard(cand)
-        return math.nan
+                break
+            heapq.heappop(self.fallback_heap)
+            self.in_frontier.discard(cand)
+        if self.max_stack and self.fallback_heap:
+            ny, nm, nd = self.fallback_heap[0]
+            cand_h = (-ny, -nm, -nd)
+            latest = self.max_stack[-1] if self.max_stack[-1] >= cand_h else cand_h
+        elif self.max_stack:
+            latest = self.max_stack[-1]
+        elif self.fallback_heap:
+            ny, nm, nd = self.fallback_heap[0]
+            latest = (-ny, -nm, -nd)
+        else:
+            return math.nan
+        if self.operation == 'cumulative':
+            return self.valid_values[latest]
+        if self.operation == 'single_quarter':
+            return self.sq_cache.get(latest, math.nan)
+        if self.operation == 'yoy':
+            return self.yoy_cache.get(latest, math.nan)
+        return self.ttm_cache.get(latest, math.nan)
+
+
+def _events_are_ordered(eff_ns: np.ndarray, avail_ns: np.ndarray, rev_cols: list[list[object]]) -> bool:
+    n = len(eff_ns)
+    if n <= 1:
+        return True
+    if bool(np.all(eff_ns[:-1] < eff_ns[1:])):
+        return True
+    if not bool(np.all(eff_ns[:-1] <= eff_ns[1:])):
+        return False
+    tied = np.flatnonzero(eff_ns[:-1] == eff_ns[1:])
+    for i in tied.tolist():
+        if avail_ns[i] > avail_ns[i + 1]:
+            return False
+        if avail_ns[i] < avail_ns[i + 1]:
+            continue
+        for col in rev_cols:
+            a, b = col[i], col[i + 1]
+            if a is None and b is None:
+                continue
+            if a is None:
+                break
+            if b is None:
+                return False
+            if a == b:
+                continue
+            try:
+                if a < b:
+                    break
+                return False
+            except TypeError:
+                return False
+    return True
 
 
 def scan(
@@ -247,7 +333,7 @@ def scan(
 
     prep = _ensure_available(events, available_col=available_col, pub_col=pub_col, announced_col=announced_col, timezone=timezone)
     avail = prep[available_col]
-    report_dt = pd.to_datetime(prep[report_col], errors='coerce').dt.normalize()
+    report_dt = _parse_report_dates(prep[report_col])
     valid_pos = np.flatnonzero((avail.notna() & report_dt.notna()).to_numpy())
     if len(valid_pos) == 0:
         return pd.Series(np.nan, index=cutoff_idx, dtype=float, name=series_name)
@@ -255,7 +341,7 @@ def scan(
     rep_valid = report_dt.iloc[valid_pos]
     avail_ns_valid = avail.iloc[valid_pos].astype('datetime64[ns, UTC]').array.asi8
     rep_start_ns_valid = (
-        rep_valid.dt.tz_localize(timezone, nonexistent='shift_forward', ambiguous='earliest')
+        rep_valid.dt.tz_localize(timezone, nonexistent='shift_forward', ambiguous=np.ones(len(rep_valid), dtype=bool))
         .dt.tz_convert('UTC')
         .astype('datetime64[ns, UTC]')
         .array.asi8
@@ -273,26 +359,40 @@ def scan(
 
     keep_pos = valid_pos[in_scope]
     rep_in_scope = rep_valid.iloc[in_scope]
+    eff_in_scope = eff_vis_ns_valid[in_scope]
+    avail_in_scope = avail_ns_valid[in_scope]
     present_rev = [c for c in dict.fromkeys(revision_columns) if c in prep.columns and c not in (report_col, available_col, value_col)]
-    eff_col, avail_ns_col = '__pit_eff_vis_ns__', '__pit_avail_ns__'
-    work = pd.DataFrame(
-        {
-            eff_col: eff_vis_ns_valid[in_scope],
-            avail_ns_col: avail_ns_valid[in_scope],
-            '__pit_y__': rep_in_scope.dt.year.to_numpy(dtype=np.int64),
-            '__pit_m__': rep_in_scope.dt.month.to_numpy(dtype=np.int64),
-            '__pit_d__': rep_in_scope.dt.day.to_numpy(dtype=np.int64),
-            '__pit_v__': pd.to_numeric(prep[value_col].iloc[keep_pos], errors='coerce').to_numpy(dtype=float),
-            **{c: prep[c].iloc[keep_pos].reset_index(drop=True) for c in present_rev},
-        }
-    ).sort_values([eff_col, avail_ns_col, *present_rev], kind='mergesort', na_position='first')
+    rev_raw = [prep[c].iloc[keep_pos].reset_index(drop=True) for c in present_rev]
+    rev_norm = [[None if pd.isna(v) else v for v in s.tolist()] for s in rev_raw]
 
-    eff_list: list[int] = work[eff_col].tolist()
-    avail_list: list[int] = work[avail_ns_col].tolist()
-    periods: list[_PeriodKey] = list(zip(work['__pit_y__'].tolist(), work['__pit_m__'].tolist(), work['__pit_d__'].tolist()))
-    vals: list[float] = work['__pit_v__'].tolist()
-    if present_rev:
+    if _events_are_ordered(eff_in_scope, avail_in_scope, rev_norm):
+        eff_list: list[int] = eff_in_scope.tolist()
+        avail_list: list[int] = avail_in_scope.tolist()
+        periods: list[_PeriodKey] = list(
+            zip(rep_in_scope.dt.year.tolist(), rep_in_scope.dt.month.tolist(), rep_in_scope.dt.day.tolist())
+        )
+        vals: list[float] = pd.to_numeric(prep[value_col].iloc[keep_pos], errors='coerce').to_numpy(dtype=float).tolist()
+        rev_cols_norm = rev_norm
+    else:
+        eff_col, avail_ns_col = '__pit_eff_vis_ns__', '__pit_avail_ns__'
+        work = pd.DataFrame(
+            {
+                eff_col: eff_in_scope,
+                avail_ns_col: avail_in_scope,
+                '__pit_y__': rep_in_scope.dt.year.to_numpy(dtype=np.int64),
+                '__pit_m__': rep_in_scope.dt.month.to_numpy(dtype=np.int64),
+                '__pit_d__': rep_in_scope.dt.day.to_numpy(dtype=np.int64),
+                '__pit_v__': pd.to_numeric(prep[value_col].iloc[keep_pos], errors='coerce').to_numpy(dtype=float),
+                **{c: s for c, s in zip(present_rev, rev_raw)},
+            }
+        ).sort_values([eff_col, avail_ns_col, *present_rev], kind='mergesort', na_position='first')
+        eff_list = work[eff_col].tolist()
+        avail_list = work[avail_ns_col].tolist()
+        periods = list(zip(work['__pit_y__'].tolist(), work['__pit_m__'].tolist(), work['__pit_d__'].tolist()))
+        vals = work['__pit_v__'].tolist()
         rev_cols_norm = [[None if pd.isna(v) else v for v in work[c].tolist()] for c in present_rev]
+
+    if rev_cols_norm:
         rev_keys: list[tuple[object, ...]] = list(zip(avail_list, *rev_cols_norm))
     else:
         rev_keys = [(a,) for a in avail_list]
@@ -335,7 +435,7 @@ def scan_reference_as_of(
     """Single-cutoff reference evaluator built directly on ``restore_pit_report_history``."""
     _validate_operation(operation)
     cutoff = pd.Timestamp(as_of_utc)
-    if pd.isna(cutoff) or cutoff.tzinfo is None:
+    if pd.isna(cutoff) or not _is_utc_tz(cutoff.tzinfo):
         raise ValueError('as_of_utc must be timezone-aware UTC')
     _validate_single_instrument(events, key_col)
     if events.empty or value_col not in events.columns:
@@ -345,7 +445,8 @@ def scan_reference_as_of(
     prep = _ensure_available(events, available_col=available_col, pub_col=pub_col, announced_col=announced_col, timezone=timezone)
     present_rev = [c for c in dict.fromkeys(revision_columns) if c in prep.columns and c not in (report_col, available_col, value_col)]
     internal_key = '__pit_scan_key__'
-    slim = prep[[report_col, available_col, *present_rev, value_col]].copy()
+    slim = prep[[report_col, available_col, *present_rev, value_col]].reset_index(drop=True)
+    slim[report_col] = _parse_report_dates(slim[report_col])
     slim[internal_key] = '__single__'
     slim[value_col] = pd.to_numeric(slim[value_col], errors='coerce').astype(float)
     restored = restore_pit_report_history(
