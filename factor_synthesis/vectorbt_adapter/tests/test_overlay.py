@@ -408,6 +408,34 @@ class TestWeighting:
         assert got == pytest.approx(ref, abs=1e-12)
         assert max(abs(v) for v in got.values()) <= max_weight + 1e-12
 
+    @pytest.mark.parametrize(
+        ("weights", "max_weight", "expected"),
+        [
+            (
+                {"A": 0.7, "B": 2e-13, "C": 3e-13},
+                1e-12,
+                {"A": 1e-12, "B": 1e-12, "C": 1e-12},
+            ),
+            (
+                {"A": -0.7, "B": -2e-13, "C": -3e-13},
+                1e-12,
+                {"A": -1e-12, "B": -1e-12, "C": -1e-12},
+            ),
+            (
+                {"A": 1.2e-12, "B": 2e-13, "C": 3e-13},
+                1e-12,
+                {"A": 1e-12, "B": 2.8e-13, "C": 4.2e-13},
+            ),
+        ],
+        ids=["small_cap_nonneg_full", "small_cap_short_full", "small_cap_partial_redistrib"],
+    )
+    def test_apply_max_weight_cap_preserves_small_positive_headroom(
+        self, weights: dict[str, float], max_weight: float, expected: dict[str, float]
+    ):
+        """NERE-3883 R2 P1.3 (I6): small positive/signed caps scale tolerance so remaining headroom still fills."""
+        got = apply_max_weight_cap(weights, max_weight)
+        assert got == pytest.approx(expected, rel=1e-12, abs=1e-18)
+
     @pytest.mark.parametrize("case_idx", range(20))
     def test_apply_max_weight_cap_signed_differential_matches_magnitude_caps(
         self, case_idx: int

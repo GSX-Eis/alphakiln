@@ -139,7 +139,8 @@ def apply_max_weight_cap(
         raise ValueError(f"max_weight must be positive and finite, got {max_weight!r}")
     if not weights:
         return {}
-    return apply_magnitude_caps(weights, dict.fromkeys(weights, cap))
+    tol = min(1e-12, cap * 1e-12)
+    return apply_magnitude_caps(weights, dict.fromkeys(weights, cap), tol=tol)
 
 
 def blend_partial_rebalance(
@@ -2332,7 +2333,9 @@ def compute_target_weights(
         order_fees_arr,
         slippage=float(runner.slippage),
         init_cash=float(runner.init_cash),
-        allow_short=bool(runner.allow_short),
+        allow_short=bool(
+            runner.allow_short and not getattr(runner, "all_equal_weight", False)
+        ),
     )
     runner._last_order_fees = order_fees
     runner._execution_diagnostics = {

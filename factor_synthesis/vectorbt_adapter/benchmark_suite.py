@@ -32,7 +32,6 @@ from .utils import format_rebalance_date, parse_rebalance_freq
 _CACHE_KEY_VERSION = 5
 _CACHE_SCHEMA_VERSION = 6
 _EW_BENCHMARK_STRIPPED_TOP_KEYS = (
-    "strategy_plugin",
     "strict_max_actual_holdings",
     "banding",
     "tranches",
@@ -289,6 +288,11 @@ def _run_one(
         # the candidate's calendar, tradability, and cost/slippage assumptions.
         top_cfg["allow_short"] = False
         top_cfg["selection_quality"] = {"enabled": False}
+        raw_plugin = top_cfg.pop("strategy_plugin", None)
+        if isinstance(raw_plugin, Mapping) and raw_plugin.get("rebalance_dates_source"):
+            top_cfg["strategy_plugin"] = {
+                "rebalance_dates_source": raw_plugin["rebalance_dates_source"]
+            }
         for key in _EW_BENCHMARK_STRIPPED_TOP_KEYS:
             top_cfg.pop(key, None)
         runner_config.pop("liquidity_cap", None)

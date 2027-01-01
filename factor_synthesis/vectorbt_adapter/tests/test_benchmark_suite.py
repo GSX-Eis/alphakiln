@@ -339,6 +339,8 @@ def test_direct_runner_all_equal_weight_beats_allow_short_and_exempts_violations
         runner.close()
 
     assert "error" not in res, res
+    assert runner.allow_short is False
+    assert res["execution_diagnostics"]["effective_allow_short"] is False
     assets = res["portfolio"].asset_value(group_by=False)
     assert (assets.iloc[-1] > 0.0).all()
     assert res["max_holding_count"] == 6
@@ -352,3 +354,49 @@ def test_direct_runner_all_equal_weight_beats_allow_short_and_exempts_violations
     assert non_ew_metrics["max_holding_count"] == 6
     assert non_ew_metrics["holding_count_violation_days"] == len(days) - 1
     assert non_ew_metrics["max_excess_holding_notional"] > 0.0
+
+
+@pytest.mark.parametrize(
+    "plugin_extra",
+    [{}, {"plugin_id": "rank_top_k_equal_weight_v1"}],
+    ids=["schedule_only", "schedule_with_selection_plugin"],
+)
+def test_equal_weight_benchmark_preserves_plugin_schedule(
+    tmp_path, monkeypatch, plugin_extra
+):
+    """NERE-3883 R2 P1.1 (I2): stripping strategy_plugin on EW keeps rebalance_dates_source while dropping plugin_id."""
+    import json
+    from hashlib import sha256
+    from utils.trading_calendar import TradingCalendar
+
+    days, prices = _make_six_rising_panel()
+    monkeypatch.setattr(
+        "utils.trading_calendar.load_trading_calendar",
+        lambda *a, **k: TradingCalendar(days, days[0], days[-1]),
+    )
+    path = tmp_path / "schedule.json"
+    payload = json.dumps({"dates": [days[12].strftime("%Y-%m-%d")]}).encode()
+    path.write_bytes(payload)
+    source = {"path": str(path), "sha256": sha256(payload).hexdigest(), "field": "dates"}
+    cfg = {
+        "top_k_strategy": {
+            "top_k": 1,
+            "enable_tday_filter": False,
+            "strategy_plugin": {**plugin_extra, "rebalance_dates_source": source},
+        }
+    }
+    result, _ = benchmark_suite._run_one(
+        cfg,
+        benchmark_suite.equal_score_panel(prices),
+        prices,
+        prices,
+        None,
+        {},
+        all_equal_weight=True,
+    )
+    assert "error" not in result, result
+    assert list(pd.to_datetime(result["rebalance_dates"])) == [days[12]]
+    assets = result["portfolio"].asset_value(group_by=False)
+    assert (assets.iloc[-1] > 0.0).all()
+    assert result["max_holding_count"] == 6
+    assert result["holding_count_violation_days"] == 0
