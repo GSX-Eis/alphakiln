@@ -28,6 +28,8 @@ class VolatilityBucketConsensusPreSelectionStrategy(PreSelectionStrategy):
     """Select factors that remain useful across volatility buckets."""
 
     name = "volatility_bucket_consensus"
+    metric_keys = {"min_abs_ic", "min_regimes", "consensus_sign", "max_correlation"}
+    extra_keys = {"volatility_proxy", "regime_quantiles", "min_bucket_samples", "min_bucket_dates"}
 
     def __init__(self, config: Dict[str, Any], logger: Optional[logging.Logger] = None):
         super().__init__(config, logger)

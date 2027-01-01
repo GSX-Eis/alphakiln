@@ -43,6 +43,7 @@ class MIPreSelectionStrategy(PreSelectionStrategy):
     """
     
     name = "mi"
+    metric_keys = {"min_mi", "max_correlation"}
     
     def select(self, X: pd.DataFrame, y: pd.Series) -> List[str]:
         """

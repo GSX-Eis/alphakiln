@@ -269,7 +269,7 @@ def build_label_grid(
         calendar = calendars.get(instrument, calendars.get(None))
         allow_close_anchor = session_or_week and calendar is not None
         backward = ends < starts if allow_close_anchor else ends <= starts
-        if backward.any() or (ends[:-1] > starts[1:]).any():
+        if not starts.is_unique or backward.any() or (ends[:-1] > starts[1:]).any():
             raise BarEvaluationIntegrityError("per_bar_labels.csv contains overlapping Bar slots")
         observed.append((starts, ends))
         if calendar is None or (calendar.is_domestic_futures and bucket_strategy is None and not session_or_week):

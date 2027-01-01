@@ -155,13 +155,7 @@ class TargetCSProcessor(Processor):
     Implements target_cs_demean, target_cs_rank, target_cs_standardize from config.
     Applied to labels during training (learn_processor).
     
-    Logic:
-        - If cs_rank=True: Apply rank transform then demean
-        - Else:
-            - If cs_demean=True: Subtract cross-sectional mean
-            - If cs_standardize=True: Divide by cross-sectional std
-    
-    Reference: lasso_method.py lines 331-352, lightgbm_method.py lines 536-550
+    Apply enabled steps in order: percentile rank, demean, divide by sample std.
     """
     
     def __init__(
@@ -184,15 +178,11 @@ class TargetCSProcessor(Processor):
 
         orig_attrs = getattr(df, "attrs", None)
         plain = strip_pandas_attrs(df)
-        g = plain.groupby(level="datetime", sort=False)
-        if self.cs_rank:
-            ranked = g.rank(pct=True)
-            out = ranked - ranked.groupby(level="datetime", sort=False).transform("mean")
-        else:
-            out = plain - g.transform("mean") if self.cs_demean else plain.copy()
-            if self.cs_standardize:
-                std = out.groupby(level="datetime", sort=False).transform("std")
-                out = out / std.replace(0, np.nan).fillna(self.eps)
+        from ..pipeline.preprocessing import _transform_target_cs
+
+        out = _transform_target_cs(
+            plain, "datetime", self.cs_rank, self.cs_demean, self.cs_standardize, self.eps
+        )
         return restore_pandas_attrs(out, orig_attrs)
 
 

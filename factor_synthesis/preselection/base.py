@@ -235,6 +235,10 @@ class PreSelectionStrategy(ABC):
     
     name: str = "base"  # 策略名称，子类必须覆盖
     
+    # Only strategies declaring a metrics contract use this configuration format.
+    metric_keys = None
+    extra_keys = frozenset()
+
     def __init__(self, config: Dict[str, Any], logger: Optional[logging.Logger] = None):
         """
         初始化策略
@@ -243,6 +247,18 @@ class PreSelectionStrategy(ABC):
             config: 策略配置字典，来自 synthesis_config['pre_selection']
             logger: 日志记录器，若为None则创建默认logger
         """
+        if self.metric_keys is not None:
+            if "max_correlation" in config:
+                raise ValueError("Place max_correlation under metrics")
+            unknown = config.keys() - {"strategy", "enabled", "metrics", "fallback_top_n"} - self.extra_keys
+            if unknown:
+                raise ValueError(f"Unknown {self.name} configuration keys: {sorted(unknown)}")
+            metrics = config.get("metrics", {})
+            if not isinstance(metrics, dict):
+                raise ValueError("metrics must be a mapping")
+            unknown = metrics.keys() - self.metric_keys
+            if unknown:
+                raise ValueError(f"Unknown {self.name} metrics: {sorted(unknown)}")
         self.config = config
         self.logger = logger or logging.getLogger(self.__class__.__name__)
         self._performance_report: Optional[pd.DataFrame] = None

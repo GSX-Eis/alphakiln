@@ -303,7 +303,9 @@ def resolve_calendar_signal_bar(
         return pd.Timestamp(prev[0]).strftime("%Y-%m-%d")
 
     ts = pd.Timestamp(current_bar_key)
-    ts_utc = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+    if ts.tzinfo is None:
+        raise ValueError("current_bar_key must include a timezone for timestamp keys")
+    ts_utc = ts.tz_convert("UTC")
     session = calendar.session_at(ts_utc, frequency=frequency) or calendar.session_at(ts_utc)
     if session is None:
         return None

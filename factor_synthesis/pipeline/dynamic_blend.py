@@ -64,7 +64,7 @@ class DynamicBlendConfig:
     bias: float = 0.0
     lookback_window: int = 60
     use_icir: bool = False
-    smoothing_scale: float = 0.1
+    smoothing_scale: Optional[float] = None
     min_samples: int = 20
     correlation_aware: bool = False
     shrinkage: float = 0.5
@@ -72,7 +72,7 @@ class DynamicBlendConfig:
 
     def __post_init__(self):
         """Validate configuration parameters."""
-        for name in ('max_delta', 'bias', 'smoothing_scale'):
+        for name in ('max_delta', 'bias'):
             if not np.isfinite(getattr(self, name)):
                 raise ValueError(f"{name} must be finite, got {getattr(self, name)}")
         if not 0.0 <= self.base_ratio <= 1.0:
@@ -89,7 +89,9 @@ class DynamicBlendConfig:
             )
         if self.lookback_window < 1:
             raise ValueError(f"lookback_window must be >= 1, got {self.lookback_window}")
-        if self.smoothing_scale <= 0:
+        if self.smoothing_scale is not None and (
+            not np.isfinite(self.smoothing_scale) or self.smoothing_scale <= 0
+        ):
             raise ValueError(f"smoothing_scale must be positive, got {self.smoothing_scale}")
         if not 0.0 <= self.shrinkage <= 1.0:
             raise ValueError(f"shrinkage must be in [0, 1], got {self.shrinkage}")
@@ -552,11 +554,12 @@ def compute_dynamic_blend_ratio(
     if config.use_icir:
         ml_signal = ml_ic / (ml_ic_std + 1e-8)
         prior_signal = prior_ic / (prior_ic_std + 1e-8)
-        scale = 0.5
     else:
         ml_signal = ml_ic
         prior_signal = prior_ic
-        scale = config.smoothing_scale
+    scale = config.smoothing_scale
+    if scale is None:
+        scale = 0.5 if config.use_icir else 0.1
 
     diff = prior_signal - ml_signal
     adjustment = float(np.tanh(diff / scale))

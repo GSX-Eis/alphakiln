@@ -602,6 +602,13 @@ def test_bar_page_filters_before_reading_child_rows(tmp_path: Path) -> None:
             ) VALUES (?, 0, '1min', 1, '2026-01-01T00:00:00Z', ?)
         """, [("b", "{}"), ("c", "off-page")])
 
+    assert len(query_bar_evaluation_runs(db, end_utc="2026-01-01")) == 3
+    assert len(query_bar_evaluation_runs(db, end_utc="2026-01-02T00:00Z")) == 4
+    assert query_bar_evaluation_runs(db, start_utc="2026-01-01T23:59:59.999999999Z", end_utc="2026-01-01") == []
+    assert query_bar_evaluation_runs(db, start_utc="2026-01-01T00:00:00.000000001Z", end_utc="2026-01-01") == []
+    with pytest.raises(BarEvaluationPreconditionError):
+        query_bar_evaluation_runs(db, start_utc="2026-01-02T00:00Z", end_utc="2026-01-01")
+
     filters = dict(factor_name="selected", frequency="1min", calibration_status="uncalibrated",
                    descriptive_stats_usable=True, significance_interpretation_usable=False, has_trial_ledger=False)
     first = query_bar_evaluations(db, limit=1, **filters)
@@ -3014,3 +3021,11 @@ def test_nere3476_portfolio_annual_trading_days_persistence_and_legacy_compat(tm
     t_hashes = {**hashes, "summary": store.sha256_file(tampered_dir / "summary.json")}
     with pytest.raises(BarEvaluationConflictError, match="annual_trading_days"):
         ingest_evaluation(old_db, tampered_dir, expected_hashes=t_hashes)
+
+
+@pytest.mark.parametrize("value", [True, np.bool_(False)])
+def test_float_token_bool(value):
+    from backtest_and_analysis.bar_evaluation.normalization import _canonical_compare_token
+
+    with pytest.raises(BarEvaluationIntegrityError, match="bool"):
+        _canonical_compare_token(value, kind="float")

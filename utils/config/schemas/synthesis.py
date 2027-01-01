@@ -128,7 +128,7 @@ class _DynamicBlendConfig(_StrictSynthesisModel):
     lookback_window: int = Field(default=60, gt=0)
     use_icir: bool = False
     correlation_aware: bool = False
-    smoothing_scale: float = Field(default=0.1, gt=0)
+    smoothing_scale: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     shrinkage: float = Field(default=0.5, ge=0, le=1)
     topk_ic_pct: float = Field(default=0.0, ge=0, lt=1)
     min_samples: int = Field(default=20, gt=0)
@@ -163,7 +163,9 @@ class FactorGroupConfig(_StrictSynthesisModel):
 
 class _PreSelectionConfig(_StrictSynthesisModel):
     enabled: bool = False
-    metrics: dict[Literal["min_abs_ic", "min_abs_ir", "min_abs_t_stat"], float | None] = Field(default_factory=dict)
+    strategy: str = "ic_ir"
+    fallback_top_n: int = Field(default=3, ge=0)
+    metrics: dict[Literal["min_abs_ic", "min_abs_ir", "min_abs_t_stat", "max_correlation"], float | None] = Field(default_factory=dict)
 
 
 _CV_METRICS = ("ic", "r2", "top_k", "topk_return", "sharpe", "topk_sharpe",

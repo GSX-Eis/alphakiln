@@ -283,3 +283,13 @@ Failures also emit:
 - `error.code`
 - `error.message`
 - `error.details`
+
+## Comparing statistics across modules
+
+| Quantity | Module | Convention |
+| --- | --- | --- |
+| Cross-sectional scale | `evaluation/quantiles.py` | Robust scaling uses the unscaled median absolute deviation (MAD). Standard scaling uses population standard deviation (`ddof=0`). |
+| Cross-sectional scale | `factor_ops` and `panel_ops` | Robust scaling uses `1.4826 × MAD`. Standard scaling uses sample standard deviation (`ddof=1`). Thresholds expressed in these units differ from quantile thresholds. |
+| Annual return and drawdown | `execution_record/metrics.py` | Simple annual return is mean daily PnL times annual trading days divided by fixed `capital_base`. Drawdown is the gap from the running peak of cumulative PnL (including initial zero) divided by the same capital base. |
+| IR with one valid IC | `AlphalensRunner` | The legacy dictionary reports the single IC as IR for compatibility. |
+| IR with one valid IC | `EvaluationEngine` | Mean IC remains available. Sample standard deviation and IR are `NaN` with reason `insufficient_valid_cross_sections`. |

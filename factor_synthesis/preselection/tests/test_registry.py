@@ -59,15 +59,41 @@ def test_optional_dcor(monkeypatch, name, metric):
     nested = metric == "nested_dcor"
     if nested:
         X = X.assign(**{f"extra{i}": rng.normal(size=len(idx)) for i in range(8)})
-    strategy = get_preselection_strategy(name, {
+    options = {
         "parallel": {"enabled": False}, "base_metric": metric,
         "selection_metric": "ic" if nested else metric,
         "pre_filter": {"enabled": nested, "strategy": "dcor"},
         "fallback_top_n": 1, "subsample_ratio": 1., "n_bootstrap": 1,
         "selection_mode": "top_k", "per_sample_top_k": 1,
-    })
+    }
+    if name in ("dcor", "dcor_cv"):
+        options = {"parallel": {"enabled": False}, "fallback_top_n": 1}
+    strategy = get_preselection_strategy(name, options)
     if metric == "dcor" or nested:
         with pytest.raises(ImportError, match="pip install"):
             strategy.select(X, y)
     else:
         assert strategy.select(X, y) == ["signal"]
+
+
+@pytest.mark.parametrize("name", ["ic_ir", "dcor", "dcor_cv", "mi", "volatility_bucket_consensus"])
+def test_preselection_keys(name):
+    from factor_synthesis.preselection import get_preselection_strategy
+
+    with pytest.raises(ValueError, match="Place max_correlation under metrics"):
+        get_preselection_strategy(name, {"max_correlation": 0.6})
+    for invalid in ({"metrcs": {}}, {"metrics": {"max_correlaton": 0.6}}):
+        with pytest.raises(ValueError, match="Unknown"):
+            get_preselection_strategy(name, invalid)
+
+
+def test_preselection_schema_correlation():
+    from factor_synthesis.preselection import get_preselection_strategy
+    from utils.config.schemas.synthesis import _PreSelectionConfig
+
+    cfg = _PreSelectionConfig(enabled=True, strategy="ic_ir", fallback_top_n=2, metrics={"max_correlation": 0.7})
+    index = pd.MultiIndex.from_product([pd.date_range("2026-01-05", periods=5), range(12)],
+                                       names=["date", "stock_code"])
+    y = pd.Series(np.tile(np.arange(12.), 5), index=index)
+    x = pd.DataFrame({"a": y, "b": 2 * y})
+    assert len(get_preselection_strategy(cfg.strategy, cfg.model_dump()).select(x, y)) == 1

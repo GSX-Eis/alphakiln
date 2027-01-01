@@ -60,7 +60,7 @@ class TestDynamicBlendConfig:
         assert config.max_delta == 0.3
         assert config.lookback_window == 60
         assert config.use_icir is False
-        assert config.smoothing_scale == 0.1
+        assert config.smoothing_scale is None
         assert config.min_samples == 20
     
     def test_valid_custom_config(self):

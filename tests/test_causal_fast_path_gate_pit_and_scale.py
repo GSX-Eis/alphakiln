@@ -3476,3 +3476,14 @@ def test_bar_window_counts_per_instrument_session(reverse, target_value, expecte
                        rtol=1e-10, atol=1e-12)
     assert state["reason"] == "lookahead_global_factor_scale_mismatch"
     assert list(state["pit"].values()) == [expected]
+
+
+def test_gate_window_order():
+    from backtest_and_analysis.evaluation.causal_gate import _gate_windows
+
+    factor, _ = _window_panel("clean")
+    factor.start_date, factor.end_date = "2026-01-09", "2026-01-05"
+    with pytest.raises(ValueError, match="start_date"):
+        _gate_windows(factor, "full")
+    factor.start_date = factor.end_date
+    assert _gate_windows(factor, "full")[0].short_history

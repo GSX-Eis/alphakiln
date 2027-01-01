@@ -528,3 +528,18 @@ def test_slot_daily_descriptive_ingestion_requires_reconstructible_calendar(
         receipt = ingest(db, paths)
         assert receipt.status == "inserted"
         assert receipt.split_rows == 0
+
+
+@pytest.mark.parametrize("frequency", ["1d", "1w"])
+def test_unique_close_anchors(custom_calendar, frequency):
+    calendar, _ = custom_calendar
+    schedule = BarSchedule(calendar, frequency)
+    closes = [schedule.available_at(t) for t in calendar.bar_grid(frequency).timestamp_utc[:2]]
+    labels = pd.DataFrame(dict(instrument_id=["A", "A", "B"], frequency=frequency,
+                               signal_timestamp=[closes[1], closes[0], closes[0]]))
+    labels["signal_available_at"] = labels.signal_timestamp
+    summary = {"calendar_identity": {"view": "ETH"}}
+    grid_validation.build_label_grid(summary, labels, {None: calendar}, bucket_strategy=None)
+    with pytest.raises(BarEvaluationIntegrityError, match="overlapping"):
+        grid_validation.build_label_grid(summary, pd.concat([labels, labels.iloc[:1]]),
+                                         {None: calendar}, bucket_strategy=None)
