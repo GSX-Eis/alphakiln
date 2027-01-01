@@ -1074,6 +1074,21 @@ def test_date_only_rebalance_uses_declared_market_at_both_edges():
         assert intraday_rebalance_sessions(calendar, "weekly", 5).tolist() == expected
 
 
+def test_monthly_weekly_labels_use_rth_grid():
+    cal = SessionCalendar("UTC_24X7", "2025-01-01", "2025-03-01",
+                          rth_reference_calendar="NYSE")
+    bars = pd.DatetimeIndex(cal.bar_grid("1w", view="RTH").timestamp_utc, name="date")
+    prices = pd.DataFrame({"A": 100.0}, index=bars[bars.month == 1])
+    slot = SimpleNamespace(calendar=cal, bar_feed=SimpleNamespace(view="RTH"))
+    synth = SimpleNamespace(
+        frequency="1w", _get_label_slot=lambda: slot,
+        config={"performance_evaluation": {"top_k_strategy": {
+            "rebalance_freq": "monthly", "nth_trading_day": 2}}},
+        _compute_dynamic_pools_for_topk=lambda *_: {},
+    )
+    assert FactorSynthesizer._label_rebalance_dates(synth, prices) == [prices.index[1]]
+
+
 def test_monthly_rebalance_does_not_assume_chinese_holidays():
     dates = pd.bdate_range("2024-10-08", "2024-10-31")
     synthetic = TradingCalendar(dates, dates[0], dates[-1], calendar_id="XSHG")

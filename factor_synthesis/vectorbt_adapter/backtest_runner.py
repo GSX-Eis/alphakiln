@@ -28,6 +28,7 @@ from utils.slots.contracts import ExecutionProfile, MarketSlot
 from utils.time_axis import Frequency
 
 from ..portfolio_plugins import get_position_plugin, get_strategy_plugin
+from ..core.pool_manager import market_bar_grid
 
 from .utils import (
     compute_rebalance_dates,
@@ -496,7 +497,13 @@ class VectorBTBacktestRunner:
 
         # Missing whole-market rows cannot become shorter holding periods.
         market_calendar = self._trading_calendar()
-        expected = self._slot_provider.align_price_index(price_df, market_calendar)
+        view = getattr(getattr(self.slot, "bar_feed", None), "view", "ETH") or "ETH"
+        if self.frequency == "1w" and rebalance_freq == "monthly" and view == "RTH":
+            # Validate prices against the same weekly closes used for labels.
+            grid = market_bar_grid(self.slot, self.frequency, price_df.index[0], price_df.index[-1])
+            expected = pd.DatetimeIndex(grid.timestamp_utc).as_unit("ns")
+        else:
+            expected = self._slot_provider.align_price_index(price_df, market_calendar)
         if not pd.DatetimeIndex(price_df.index).as_unit("ns").equals(expected.as_unit("ns")):
             raise ValueError('Backtest prices must cover every market session in order; import missing dates')
         # DuckDB dates may be microseconds; VectorBT requires identical index metadata.
@@ -668,7 +675,7 @@ class VectorBTBacktestRunner:
                 rebalance_dates = [d.to_pydatetime() for d in common_dates[::step]]
             elif self.frequency == "1w":
                 rebalance_dates = weekly_bar_rebalance_dates(
-                    common_dates, rebalance_freq, self.nth_trading_day, market_calendar,
+                    common_dates, rebalance_freq, self.nth_trading_day, market_calendar, view=view,
                 )
                 no_planned_rebalances = not rebalance_dates
             elif intraday or common_dates.tz is not None:

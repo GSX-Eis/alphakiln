@@ -1188,6 +1188,7 @@ class FactorSynthesizer:
         if kind == "week":
             return weekly_bar_rebalance_dates(
                 factor_dates.unique().sort_values(), frequency, nth, getattr(slot, "calendar", None),
+                view=getattr(getattr(slot, "bar_feed", None), "view", "ETH") or "ETH",
             )
         if slot is not None:
             calendar = slot.calendar

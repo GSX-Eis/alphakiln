@@ -4003,6 +4003,44 @@ def test_monthly_weekly_bar_anchor_is_prefix_invariant(tmp_path, nth, _intraday_
         runner.close()
 
 
+def test_monthly_weekly_rth_orders(tmp_path, _intraday_order_kernels):
+    from copy import copy
+    from dataclasses import replace
+
+    slot, _, _ = _make_24x7_hourly_slot(tmp_path, allow_short=False, symbols=("A",))
+    cal = SessionCalendar("UTC_24X7", "2025-01-01", "2025-03-01", rth_reference_calendar="NYSE")
+    feed = copy(slot.bar_feed)
+    feed.calendar, feed.view = cal, "RTH"
+    micro = replace(slot.microstructure, calendar=cal, view="RTH")
+    slot = replace(slot, calendar=cal, bar_feed=feed, microstructure=micro)
+    bars = pd.DatetimeIndex(cal.bar_grid("1w", view="RTH").timestamp_utc, name="date")
+    prices = pd.DataFrame({"A": 100.0}, index=bars[bars.month == 1])
+    top = dict(top_k=1, score_source="input_factor", rebalance_freq="monthly", nth_trading_day=2)
+    runner = VectorBTBacktestRunner({"top_k_strategy": top}, slot=slot, frequency="1w")
+    try:
+        result = runner.run_backtest(prices, prices, open_df=prices)
+        assert result["rebalance_dates"] == [prices.index[1]]
+        assert result["portfolio"].orders.records_readable.Timestamp.tolist() == [prices.index[1]]
+        missing = prices.drop(prices.index[1])
+        with pytest.raises(ValueError, match="cover every market session"):
+            runner.run_backtest(missing, missing, open_df=missing)
+    finally:
+        runner.close()
+
+
+def test_monthly_weekly_rth_prefix_waits_for_friday_close():
+    from factor_synthesis.vectorbt_adapter.utils import weekly_bar_rebalance_dates
+
+    cal = SessionCalendar("UTC_24X7", "2025-01-01", "2025-01-30", rth_reference_calendar="NYSE")
+    bars = pd.DatetimeIndex(cal.bar_grid("1w", view="RTH").timestamp_utc)
+    assert weekly_bar_rebalance_dates(bars[:1], "monthly", 2, cal, view="RTH") == []
+    assert weekly_bar_rebalance_dates(bars, "monthly", 2, cal, view="RTH") == [bars[1]]
+    # The next ETH close is in February, but RTH still has a January close.
+    assert weekly_bar_rebalance_dates(bars, "monthly", 5, cal, view="RTH") == []
+    eth = pd.DatetimeIndex(cal.bar_grid("1w").timestamp_utc)
+    assert weekly_bar_rebalance_dates(eth, "monthly", 2, cal, view=None) == [eth[1]]
+
+
 def test_weekly_bar_rejects_zero_ordinal():
     from factor_synthesis.vectorbt_adapter.utils import weekly_bar_rebalance_dates
 
