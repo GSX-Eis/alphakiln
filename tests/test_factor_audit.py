@@ -3045,8 +3045,6 @@ def test_external_data_source(tmp_path: Path, imports: str, body: str) -> None:
     f"conn = factory(); conn.sql({_NATIVE_SQL!r})",
     f"self.conn = factory(); self.conn.execute({_NATIVE_SQL!r})",
     f"pd.read_sql_query(sql={_NATIVE_SQL!r}, con=unknown_conn)",
-    "importlib.import_module('pandas').read_csv('a.csv')",
-    "lib = __import__('numpy'); lib.load('values.npy')",
 ])
 def test_unknown_data_source_requires_review(tmp_path: Path, body: str) -> None:
     path = tmp_path / "factor.py"
@@ -3369,7 +3367,7 @@ def test_nere3885_flow_sensitive_origin_tracking(
         pytest.param("import builtins", "builtins.__dict__.get('open')('a.csv')", "blocked", "external_data_source", id="nere3885_builtins_dict_get_open"),
         pytest.param("import builtins", "builtins.__dict__[dyn_attr]('a.csv')", "blocked", "[dynamic_unresolved]", id="nere3885_builtins_dict_dynamic_key"),
         pytest.param("import duckdb", "vars(duckdb)['sql']('SELECT 1')", "blocked", "external_data_source", id="nere3885_vars_duckdb_sql"),
-        pytest.param("import importlib", "importlib.import_module('urllib.request').urlopen('https://example.com')", "blocked", "[dynamic_unresolved]", id="nere3885_importlib_urlopen"),
+        pytest.param("import importlib", "importlib.import_module('urllib.request').urlopen('https://example.com')", "blocked", "external_data_source: urllib.request.urlopen", id="nere3885_importlib_urlopen"),
         pytest.param("import importlib", "importlib.import_module(dyn_attr).read()", "blocked", "[dynamic_unresolved]", id="nere3885_importlib_dynamic_mod"),
         # #17: expanded external file/DB/network I/O readers
         pytest.param("import pyarrow.feather", "pyarrow.feather.read_feather('a.feather')", "blocked", "external_data_source", id="nere3885_pyarrow_feather_dotted"),
@@ -3407,3 +3405,50 @@ def test_nere3885_reflection_and_external_io(
         assert expected_substr in rec["reason"], rec
     else:
         assert rec["reason"] == "" and rec["evidence"] == []
+
+
+@pytest.mark.parametrize("imports,body,reason", [
+    ("", "panel = data.loc[:, ['close']]\nreturn panel.query('close > 0')", ""),
+    ("", "panel = data\nif False:\n    import duckdb as panel\nreturn panel.query('close > 0')", ""),
+    ("import duckdb", "panel = duckdb\nselect = lambda: panel.query('close > 0')\n"
+     "panel = data\nreturn select()", ""),
+    ("import duckdb", "panel = duckdb\ndef select():\n    return panel.query('close > 0')\n"
+     "panel = data\nresult = select()\nreturn result", ""),
+    ("import duckdb", "panel = data\ndef select():\n    return panel.query('close > 0')\n"
+     "result = select()\npanel = duckdb\nreturn result", ""),
+    ("import duckdb", "panel = data\ndef select():\n    return panel.query('close > 0')\n"
+     "panel = duckdb\nreturn select()", "duckdb.query"),
+    ("import duckdb", "panel = duckdb\ndef select(panel=panel):\n    return panel.query('close > 0')\n"
+     "panel = data\nreturn select()", "duckdb.query"),
+    ("import pandas as pd", "for value in (1,):\n    reader = pd.read_csv\nelse:\n"
+     "    return reader('example.csv')", "pandas.read_csv"),
+    ("import pandas as pd", "try:\n    reader = pd.read_csv\n    raise ValueError\nexcept ValueError:\n"
+     "    return reader('example.csv')", "pandas.read_csv"),
+    ("import pandas as pd\nshared = pd", "return shared.read_csv('example.csv')", "pandas.read_csv"),
+    ("import pandas as pd\nfor value in (1,):\n    reader = pd.read_csv\nelse:\n    shared = reader",
+     "return shared('example.csv')", "pandas.read_csv"),
+    ("import pandas as pd\ntry:\n    reader = pd.read_csv\n    risky()\n    reader = None\n"
+     "except ValueError:\n    shared = reader", "return shared('example.csv')", "pandas.read_csv"),
+    ("import io, h5py", "read = io.FileIO if flag else h5py.File\nreturn read('example.bin')",
+     "h5py.File; external_data_source: io.FileIO"),
+    ("import importlib, io", "read = importlib.import_module('math').sqrt if flag else io.FileIO\n"
+     "return read('example.bin')", "io.FileIO"),
+    ("import importlib", "return importlib.import_module('io').FileIO('example.bin')", "io.FileIO"),
+    ("import importlib", "return importlib.import_module(name).FileIO('example.bin')", "[dynamic_unresolved]"),
+    ("import importlib", "return importlib.import_module('pandas').read_csv('a.csv')", "pandas.read_csv"),
+    ("", "lib = __import__('numpy'); lib.load('values.npy')", "numpy.load"),
+])
+def test_nere3885_call_origin(tmp_path, imports, body, reason):
+    from textwrap import indent
+
+    path = tmp_path / "factor.py"
+    path.write_text(
+        f"{imports}\nclass F(FactorBase):\n    def calculate_factor(self, data, flag=False, name=None):\n"
+        + indent(body, "        ") + "\n", encoding="utf-8",
+    )
+    rec, _ = scan_file(path, root_dir=tmp_path)
+    if not reason:
+        assert (rec["verdict"], rec["reason"], rec["evidence"]) == ("native", "", [])
+    else:
+        prefix = reason if reason.startswith("[") else f"[missing_impl] external_data_source: {reason}"
+        assert rec["verdict"] == "blocked" and rec["reason"].startswith(prefix), rec

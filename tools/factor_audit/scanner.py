@@ -1243,19 +1243,24 @@ class _LocalModules:
         env: dict[str, set[_Origin]] = {}
         dotted: dict[str, tuple[Path, str]] = {}
 
-        def _br(blocks: list[list[ast.stmt]], *, keep_pre: bool = False, hnames: list[str | None] | None = None) -> None:
-            snap = {k: set(v) for k, v in env.items()}
-            states = [snap] if keep_pre else []
-            for idx, blk in enumerate(blocks):
-                env.clear(); env.update({k: set(v) for k, v in snap.items()})
-                if hnames and (hn := hnames[idx]):
-                    env[hn] = {_LOCAL_ORIGIN}
-                _walk(blk); states.append({k: set(v) for k, v in env.items()})
+        def _snapshot():
+            return {k: set(v) for k, v in env.items()}
+
+        def _merge(states):
             _merge_origin_maps(env, states)
 
+        def _br(blocks, *, handler_names=None) -> None:
+            snap, states = _snapshot(), []
+            for idx, blk in enumerate(blocks):
+                env.clear(); env.update({k: set(v) for k, v in snap.items()})
+                if handler_names and (hn := handler_names[idx]):
+                    env[hn] = {_LOCAL_ORIGIN}
+                _walk(blk); states.append(_snapshot())
+            _merge(states)
+
         def _bind(target: ast.AST, rhs: set[_Origin]) -> None:
-            keep = {o for o in rhs if (o.kind == "imported" and o.path is None and o.ref not in _PANDAS_SQL_DISPATCH and _external_reader(o.ref)) or o.kind == "dynamic_module"}
-            bound = keep or {_LOCAL_ORIGIN}
+            # SQL dispatch aliases lack a validated connection at module scope.
+            bound = {_LOCAL_ORIGIN if o.ref in _PANDAS_SQL_DISPATCH else o for o in rhs}
             for n in _iter_assigned_names(target):
                 env[n] = set(bound) if isinstance(target, ast.Name) else {_LOCAL_ORIGIN}
 
@@ -1273,22 +1278,23 @@ class _LocalModules:
                 elif isinstance(st, ast.Delete):
                     env.update({t.id: {_UNBOUND_ORIGIN} for t in st.targets if isinstance(t, ast.Name)})
                 elif isinstance(st, ast.If):
-                    _br([st.body, st.orelse])
+                    _br(_if_branches(st))
                 elif isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
-                    snap = {k: set(v) for k, v in env.items()}
+                    snap = _snapshot()
                     if isinstance(st, (ast.For, ast.AsyncFor)):
                         _bind(st.target, _eval_expr_origins(st.iter, env, dotted, {}, self, iter_elems=True))
-                    _walk(st.body); s1 = {k: set(v) for k, v in env.items()}
-                    env.clear(); env.update({k: set(v) for k, v in snap.items()})
-                    _walk(st.orelse); _merge_origin_maps(env, [snap, s1, {k: set(v) for k, v in env.items()}])
+                    _walk(st.body)
+                    end = _snapshot()
+                    _merge([snap, end])
+                    _walk(st.orelse)
+                    _merge([end, _snapshot()])
                 elif isinstance(st, (ast.With, ast.AsyncWith)):
                     for it in st.items:
                         if it.optional_vars is not None:
                             _bind(it.optional_vars, _eval_expr_origins(it.context_expr, env, dotted, {}, self))
                     _walk(st.body)
                 elif isinstance(st, ast.Try) or (hasattr(ast, "TryStar") and isinstance(st, ast.TryStar)):
-                    _br([st.body + st.orelse, *(h.body for h in st.handlers)], hnames=[None, *(h.name for h in st.handlers)])
-                    _walk(st.finalbody)
+                    _walk_try(st, _walk, _snapshot, _merge, _br)
 
         _walk(self.trees[path].body)
         self.init_origins[path] = ({k: set(v) for k, v in env.items()}, dict(dotted))
@@ -1487,6 +1493,27 @@ def _external_reader(name: str) -> bool:
     return api in _EXT_MOD_APIS.get(module, ())
 
 
+def _if_branches(node: ast.If | ast.IfExp) -> tuple:
+    if isinstance(node.test, ast.Constant):
+        return (node.body if node.test.value else node.orelse,)
+    return node.body, node.orelse
+
+
+def _walk_try(node, walk, snapshot, merge, branches):
+    # A handler may see any completed prefix, but never an assignment in else.
+    prefixes = [snapshot()]
+    for statement in node.body:
+        walk([statement])
+        prefixes.append(snapshot())
+    walk(node.orelse)
+    if node.handlers:
+        normal = snapshot()
+        merge(prefixes)
+        branches([h.body for h in node.handlers], handler_names=[h.name for h in node.handlers])
+        merge([normal, snapshot()])
+    walk(node.finalbody)
+
+
 def _merge_origin_maps(dst: dict[str, set[_Origin]], states: list[dict[str, set[_Origin]]]) -> None:
     keys = set().union(*(s.keys() for s in states))
     dst.clear()
@@ -1496,6 +1523,8 @@ def _merge_origin_maps(dst: dict[str, set[_Origin]], states: list[dict[str, set[
 
 
 def _attr_origin(o: _Origin, attr: str, dotted_local: dict[str, tuple[Path, str]]) -> _Origin:
+    if attr in ("loc", "iloc") and (o.kind == "dataframe" or (o.kind == "instance" and o.ref == "pandas.DataFrame")):
+        return _DF_ORIGIN
     if o.kind in ("imported", "instance"):
         if attr == "__dict__" and o.kind == "imported":
             return _Origin("module_dict", o.ref, o.path)
@@ -1537,7 +1566,7 @@ def _eval_expr_origins(
                 for o in rec(node.value)
             } or {_LOCAL_ORIGIN}
         if isinstance(node, ast.IfExp):
-            return rec(node.body) | rec(node.orelse)
+            return set().union(*(rec(branch) for branch in _if_branches(node)))
         if isinstance(node, ast.BoolOp):
             return {o for v in node.values for o in rec(v)} or {_LOCAL_ORIGIN}
         if isinstance(node, ast.Call):
@@ -1563,7 +1592,8 @@ def _eval_expr_origins(
                 elif o.kind == "imported" and o.path is None and o.ref in ("importlib.import_module", "builtins.__import__"):
                     pos_a, kw_a, unr = _resolve_call_args(node, consts)
                     arg0 = pos_a[0] if pos_a else kw_a.get("name")
-                    out.add(_Origin("dynamic_module", "" if (unr or arg0 is None) else (_const_str(arg0, consts) or "")))
+                    module = None if unr else _const_str(arg0, consts)
+                    out.add(_Origin("imported", module) if module else _Origin("dynamic_module"))
                 elif o.kind == "imported" and o.path is None:
                     out.add(_Origin("external_source", o.ref) if _external_reader(o.ref) else (_Origin("instance", o.ref) if o.ref in _CLASS_INSTANCE_ORIGINS else _LOCAL_ORIGIN))
                 elif o.kind == "imported" and o.path is not None:
@@ -2390,6 +2420,20 @@ class _FactorFileAuditor:
         closure_by_node: dict[int, _LocalClosure] = {}
         named_closures: dict[str, _LocalClosure] = {}
         in_converge = False
+        # Only defer non-escaping closures. Other references may invoke a callback
+        # outside the visible frame and still require conservative convergence.
+        direct = set()
+        stack = list(fn.body)
+        while stack:
+            child = stack.pop()
+            if isinstance(child, (*_METHOD, ast.Lambda, ast.ClassDef)):
+                continue
+            if isinstance(child, ast.Call) and isinstance(child.func, ast.Name):
+                direct.add(child.func)
+            stack.extend(ast.iter_child_nodes(child))
+        call_only = {n.id for n in direct} - {
+            n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n not in direct
+        }
         for arg, dflt in (*zip(pos[len(pos) - len(fn.args.defaults) :], fn.args.defaults), *zip(fn.args.kwonlyargs, fn.args.kw_defaults)):
             if dflt is not None and (val := _const_str(dflt, consts)) is not None:
                 consts[arg.arg] = val
@@ -2397,6 +2441,10 @@ class _FactorFileAuditor:
         consts, dyn, masks = self._collect_bindings(fn.body, consts, base_d, base_m)
         tuple_bindings, dyn_tuples = _collect_tuple_bindings(fn.body, mutated)
         aliases, assigned_cols, assigns = set(data_aliases), set(init_assigned), [n for n in ast.walk(fn) if isinstance(n, ast.Assign)]
+        deferred_lambdas = {
+            n.value for n in assigns if isinstance(n.value, ast.Lambda) and len(n.targets) == 1
+            and isinstance(n.targets[0], ast.Name) and n.targets[0].id in call_only
+        }
         while True:
             prev = len(aliases)
             for node in assigns:
@@ -2480,10 +2528,10 @@ class _FactorFileAuditor:
         def _eval_origins(expr: ast.AST, *, iter_elems: bool = False) -> set[_Origin]:
             return _eval_expr_origins(expr, sym_origins, dotted_local, static_consts, self.modules, connections, iter_elems=iter_elems)
 
-        def _run_branches(blocks: list[list[ast.stmt]], *, include_pre: bool = False, isolate_assigned: bool = False, handler_names: list[str | None] | None = None) -> None:
+        def _run_branches(blocks, *, isolate_assigned: bool = False, handler_names: list[str | None] | None = None) -> None:
             nonlocal assigned_cols
             snap, before_assigned = _snap(), set(assigned_cols)
-            merged_assigned, states = set(before_assigned), ([snap] if include_pre else [])
+            merged_assigned, states = set(before_assigned), []
             for idx, blk in enumerate(blocks):
                 if isolate_assigned:
                     assigned_cols = set(before_assigned)
@@ -2740,7 +2788,7 @@ class _FactorFileAuditor:
             if cl.name is not None and named_closures.get(cl.name) is cl and cl.returns_conn:
                 conn_derived.add(cl.name); callables.pop(cl.name, None); _mark_outer_der(cl.name)
 
-        def _converge_closures() -> None:
+        def _converge_closures(called: _LocalClosure | None = None) -> None:
             nonlocal in_converge
             if in_converge or not local_closures:
                 return
@@ -2749,6 +2797,8 @@ class _FactorFileAuditor:
                 for _ in range(len(local_closures) + 2):
                     changed = False
                     for cl in list(local_closures):
+                        if cl.name in call_only and cl is not called and (called is not None or cl.last_sig):
+                            continue
                         if (sig := _closure_sig(cl.free_vars)) == cl.last_sig:
                             continue
                         cl.last_sig, changed = sig, True
@@ -2780,6 +2830,9 @@ class _FactorFileAuditor:
                     return
                 if isinstance(node, ast.IfExp):
                     _walk(node.test, conditional=conditional)
+                    if len(branches := _if_branches(node)) == 1:
+                        _walk(branches[0], conditional=conditional)
+                        return
                     snap = _snap(); _walk(node.body, conditional=conditional); s_body = _snap()
                     _restore(snap); _walk(node.orelse, conditional=conditional); s_else = _snap()
                     _merge([snap, s_body, s_else] if conditional else [s_body, s_else])
@@ -2804,7 +2857,10 @@ class _FactorFileAuditor:
                         _walk(d, conditional=conditional)
                     d_conn, d_der, d_orig = _default_arg_state(node.args)
                     free_v = _collect_scope_info([ast.Return(value=node.body)], _fn_params(node.args))[2]
-                    sig, ret = _closure_sig(free_v), _audit_lambda_body(node, d_conn, d_der, d_orig)
+                    if node in deferred_lambdas:
+                        sig, ret = (), False
+                    else:
+                        sig, ret = _closure_sig(free_v), _audit_lambda_body(node, d_conn, d_der, d_orig)
                     if (existing := closure_by_node.get(id(node))) is None:
                         cl = _LocalClosure(node, None, free_v, d_conn, d_der, d_orig, sig, set(), set(), defaultdict(set), ret)
                         closure_by_node[id(node)] = cl; local_closures.append(cl)
@@ -2826,7 +2882,7 @@ class _FactorFileAuditor:
                     while isinstance(func, ast.NamedExpr):
                         func = func.value
                     if isinstance(func, ast.Name) and (called_cl := named_closures.get(func.id)) is not None:
-                        _converge_closures()
+                        _converge_closures(called_cl)
                         _apply_outer_writes(called_cl.outer_conn, called_cl.outer_der, called_cl.outer_origins)
                         if called_cl.returns_conn:
                             conn_derived.add(func.id); callables.pop(func.id, None)
@@ -2834,6 +2890,14 @@ class _FactorFileAuditor:
                         self._check_panel_col(key, node.lineno, assigned_cols) if (key := _const_str(node.args[0], consts)) is not None else self._dyn(node.lineno, f"dynamic column reference on {func.value.id}.get(...)")
                     callee_origins = _eval_origins(func)
                     handled, eff_name, b_attr, target = False, None, None, None
+
+                    # Record every proven reader before any special dispatch can return.
+                    readers = sorted({o.ref for o in callee_origins if o.kind == "imported" and o.path is None
+                                      and o.ref not in _PANDAS_SQL_DISPATCH and _external_reader(o.ref)})
+                    for reader in readers:
+                        self._external_source(node.lineno, reader)
+                    if len(readers) == len(callee_origins):
+                        return
 
                     # 1. Reflection & dynamic module/dict lookup boundaries
                     if any(o.kind == "imported" and o.path is None and o.ref == "builtins.getattr" for o in callee_origins):
@@ -2856,16 +2920,10 @@ class _FactorFileAuditor:
                         arg0 = pos_a[0] if pos_a else kw_a.get("name")
                         if unr or arg0 is None or _const_str(arg0, static_consts) is None:
                             self._dyn(node.lineno, "unresolved data source from dynamic import")
-                        return
-                    elif any(o.kind == "dynamic_module" for o in callee_origins):
-                        if any(
-                            not o.ref or "." not in o.ref or _external_reader(o.ref) or o.ref in _PANDAS_SQL_DISPATCH
-                            or (tail := o.ref.rpartition(".")[2]) in _CONNECTION_SQL or tail.startswith(("read_", "scan_", "from_"))
-                            for o in callee_origins if o.kind == "dynamic_module"
-                        ):
-                            self._dyn(node.lineno, "unresolved data source from dynamic import")
-                        return
-                    elif isinstance(func, ast.Attribute) and _is_conn(func.value):
+                        handled = True
+                    if any(o.kind == "dynamic_module" for o in callee_origins):
+                        self._dyn(node.lineno, "unresolved data source from dynamic import")
+                    if isinstance(func, ast.Attribute) and _is_conn(func.value):
                         eff_name = _CONNECTION_SQL.get(func.attr)
                         handled = eff_name is not None
                     elif isinstance(func, ast.Name) and func.id in callables:
@@ -2907,8 +2965,8 @@ class _FactorFileAuditor:
                                         self._external_source(node.lineno, f"pandas.{api}") if isinstance(con, ast.Constant) and isinstance(con.value, str) else self._dyn(node.lineno, f"unresolved data source for pandas.{api}")
                                         return
                                     eff_name, handled = api, True
-                                elif _external_reader(external):
-                                    self._external_source(node.lineno, external); return
+                                elif external in readers:
+                                    handled = True
                                 elif attr == "query" and origin in {"pandas.DataFrame", "pandas.Series"}:
                                     handled = True
                                 elif attr in _CONNECTION_SQL:
@@ -2992,19 +3050,19 @@ class _FactorFileAuditor:
                         _taint_target(stmt.target)
                 elif isinstance(stmt, ast.If):
                     _audit_expr(stmt.test)
-                    _run_branches([stmt.body, stmt.orelse], isolate_assigned=True)
-                elif isinstance(stmt, (ast.For, ast.AsyncFor)):
-                    _audit_expr(stmt.iter)
+                    _run_branches(_if_branches(stmt), isolate_assigned=True)
+                elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+                    _audit_expr(stmt.test if isinstance(stmt, ast.While) else stmt.iter)
                     pre = _snap()
-                    elem_os = _eval_origins(stmt.iter, iter_elems=True)
-                    _audit_expr(stmt.target)
-                    _track_binding(stmt.target, stmt.iter, value_origins=elem_os)
-                    _audit_stmts(stmt.body); s_body = _snap()
-                    _restore(pre); _audit_stmts(stmt.orelse)
-                    _merge([pre, s_body, _snap()])
-                elif isinstance(stmt, ast.While):
-                    _audit_expr(stmt.test)
-                    _run_branches([stmt.body, stmt.orelse], include_pre=True)
+                    if not isinstance(stmt, ast.While):
+                        elem_os = _eval_origins(stmt.iter, iter_elems=True)
+                        _audit_expr(stmt.target)
+                        _track_binding(stmt.target, stmt.iter, value_origins=elem_os)
+                    _audit_stmts(stmt.body)
+                    end = _snap()
+                    _merge([pre, end])
+                    _audit_stmts(stmt.orelse)
+                    _merge([end, _snap()])
                 elif isinstance(stmt, (ast.With, ast.AsyncWith)):
                     for item in stmt.items:
                         _audit_expr(item.context_expr)
@@ -3013,8 +3071,7 @@ class _FactorFileAuditor:
                             _track_binding(item.optional_vars, item.context_expr)
                     _audit_stmts(stmt.body)
                 elif isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)):
-                    _run_branches([stmt.body + stmt.orelse, *(h.body for h in stmt.handlers)], handler_names=[None, *(h.name for h in stmt.handlers)])
-                    _audit_stmts(stmt.finalbody)
+                    _walk_try(stmt, _audit_stmts, _snap, _merge, _run_branches)
                 elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
                     _audit_expr(stmt.subject)
                     snap, subj_has_conn, subj_os = _snap(), _has_conn(stmt.subject), _eval_origins(stmt.subject)
@@ -3044,7 +3101,10 @@ class _FactorFileAuditor:
                     sym_origins[stmt.name] = {_LOCAL_ORIGIN}
                     cl = _LocalClosure(stmt, stmt.name, free_v, d_conn, d_der, d_orig, _closure_sig(free_v), set(), set(), defaultdict(set))
                     closure_by_node[id(stmt)] = cl; local_closures.append(cl); named_closures[stmt.name] = cl
-                    _audit_def_closure(cl)
+                    if stmt.name in call_only and not stmt.decorator_list:
+                        cl.last_sig = ()
+                    else:
+                        _audit_def_closure(cl)
                 elif isinstance(stmt, ast.Return):
                     if stmt.value is not None:
                         _audit_expr(stmt.value)
