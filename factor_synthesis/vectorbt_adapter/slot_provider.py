@@ -1080,6 +1080,8 @@ class SlotDataProvider:
 
         limits_ok_row, paused_known_row = batch["limits_ok"][t_idx], batch["paused_known"][t_idx]
         halted_row, st_hist_row = batch["halted"][t_idx], batch["st_hist"][t_idx]
+        bar_present_mat = batch.get("bar_present")
+        bar_present_row = bar_present_mat[t_idx] if bar_present_mat is not None else None
         fallback_limits = batch["fallback_limits"]
         df_scale = resolve_price_scale(exec_price_df)
         df_is_raw = df_scale is PriceScale.RAW
@@ -1108,12 +1110,14 @@ class SlotDataProvider:
             if not self._is_valid_price(val):
                 continue
             used_df_fallback = True
-            if (df_is_adjusted and resolved_exec_field not in {"open", "close"}) or not limits_ok_row[si]:
+            if df_is_adjusted and resolved_exec_field not in {"open", "close"}:
                 continue
+            row_bar_present = True if bar_present_row is None else bool(bar_present_row[si])
             if side == "hold":
-                allowed_list.append(stock)
+                if limits_ok_row[si] or not row_bar_present:
+                    allowed_list.append(stock)
                 continue
-            if not df_is_raw or not paused_known_row[si] or halted_row[si]:
+            if not limits_ok_row[si] or not df_is_raw or not paused_known_row[si] or halted_row[si]:
                 continue
             hi, lo = fallback_limits.get((t_idx, si), (np.nan, np.nan))
             if not (np.isfinite(hi) and np.isfinite(lo)):
@@ -1318,7 +1322,8 @@ class SlotDataProvider:
             resolve_status = getattr(slot.microstructure, "resolve_daily_status", None)
             if callable(resolve_status):
                 session_id = str(row_grid["session_id"].iloc[0])
-                limits_ok, paused_known, _halted = resolve_status(session_id, stock)
+                limits_ok, paused_known, _halted, bar_present = resolve_status(session_id, stock)
+                hold_limits_ok = bool(limits_ok or not bar_present)
             else:
                 limits_ok = True
                 paused_known = True
@@ -1334,6 +1339,7 @@ class SlotDataProvider:
                             isinstance(p_val, (bool, np.bool_))
                             or SlotDataProvider._is_finite_number(p_val)
                         )
+                hold_limits_ok = limits_ok
             valid = bool(exec_px is not None and limits_ok)
             if not valid or not paused_known:
                 buy_ok = False
@@ -1358,7 +1364,7 @@ class SlotDataProvider:
                             row_grid.assign(side="sell"), instrument_id=stock
                         ).iloc[0]
                     )
-            hold_ok = valid
+            hold_ok = bool(exec_px is not None and hold_limits_ok)
         else:
             buy_ok = bool(
                 slot.microstructure.tradability_mask(

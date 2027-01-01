@@ -1847,3 +1847,65 @@ def test_microstructure_one_word_board_t_plus_one_scale_and_prefix_invariance_i1
     assert snap['mask'][('FLAT', 'sell')] == [False, False, False]
     assert snap['mask'][('NORM', 't1_same')] == [False, False, False]
     assert snap['mask'][('NORM', 't1_prev')] == [True, True, True]
+
+
+@pytest.mark.parametrize(
+    ('base_paused', 'all_a', 'regime', 'exp_valid'),
+    [
+        (1, False, 'absent', True),
+        (None, False, 'absent', True),
+        (1, False, True, False),
+        (None, 'absent', 'absent', False),
+    ],
+    ids=['base-true_all-a-false', 'base-null_all-a-false', 'base-true_all-a-false_regime-true', 'base-null_unknown'],
+)
+def test_label_uses_resolved_daily_pause(_ashare_jan2026_calendar, base_paused, all_a, regime, exp_valid):
+    """NERE-3882 R1 P1-1 (I6): daily label endpoints follow resolved tri-state pause overrides instead of raw base paused."""
+    from backtest_and_analysis.evaluation.labels import UnifiedReturnLabeler
+
+    day, nxt = DATES[:2]
+    with duckdb.connect(':memory:') as conn:
+        declare_market_db(conn, 'cn_equity')
+        conn.execute(_DAILY_DDL)
+        conn.executemany(
+            "INSERT INTO price_data_daily VALUES ('A', CAST(? AS DATE), 10, 10.5, 9.5, 10, 100, 1000, 1, 11, 9, ?)",
+            [(day, base_paused), (nxt, 0)],
+        )
+        if all_a != 'absent':
+            conn.execute('CREATE TABLE all_a_paused_daily (stock_code VARCHAR, date DATE, paused BOOLEAN)')
+            conn.execute("INSERT INTO all_a_paused_daily VALUES ('A', CAST(? AS DATE), ?)", [day, all_a])
+        if regime != 'absent':
+            conn.execute('CREATE TABLE regime_all_a_paused_daily_v1 (stock_code VARCHAR, date DATE, paused BOOLEAN)')
+            conn.execute("INSERT INTO regime_all_a_paused_daily_v1 VALUES ('A', CAST(? AS DATE), ?)", [day, regime])
+        slot = build_jq_ashare_local(conn, start=day, end=nxt, calendar=_ashare_jan2026_calendar)
+        assert bool(slot.microstructure.daily_tradability_table([day], ['A'])['buy_ok'][0, 0]) is exp_valid
+        labels = UnifiedReturnLabeler.from_slot(slot, apply_tradability_mask=True).label(
+            ['A'], '1d', start_date=day, end_date=nxt, horizons=(1,), entry_offset_bars=0,
+        )
+        assert labels.iloc[0].status == ('valid' if exp_valid else 'excluded')
+        assert labels.iloc[0].exclusion_reason == (None if exp_valid else 'entry_not_tradable')
+
+
+@pytest.mark.parametrize('px_scale', [PriceScale.RAW, PriceScale.FORWARD_FACTOR], ids=['raw-df', 'adjusted-df'])
+def test_missing_daily_row_keeps_hold_with_raw_fallback(_ashare_jan2026_calendar, px_scale):
+    """NERE-3882 R1 P1-2 (I6): missing price_data_daily row preserves hold eligibility with valid fallback while buy/sell fail closed."""
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+
+    day, nxt = DATES[:2]
+    px = tag_price_scale(pd.DataFrame({'B': [10.0]}, index=[pd.Timestamp(day)]), px_scale)
+    with duckdb.connect(':memory:') as conn:
+        declare_market_db(conn, 'cn_equity')
+        conn.execute(_DAILY_DDL)
+        conn.execute("INSERT INTO price_data_daily VALUES ('B', CAST(? AS DATE), 10, 10.5, 9.5, 10, 100, 1000, 1, 11, 9, 0)", [nxt])
+        for use_batch in (True, False):
+            slot = build_jq_ashare_local(conn, start=day, end=nxt, calendar=_ashare_jan2026_calendar)
+            if not use_batch:
+                slot.bar_feed.read_execution_bars = slot.bar_feed.read_execution_bars
+            provider = SlotDataProvider(slot=slot, frequency='1d')
+            opts = dict(exec_price_df=px, execution_price_field='close')
+            assert provider.filter_tradeable_stocks(day, ['B'], side='buy', **opts) == []
+            assert provider.filter_tradeable_stocks(day, ['B'], side='sell', **opts) == []
+            assert provider.filter_tradeable_stocks(day, ['B'], side='both', **opts) == []
+            assert provider.filter_tradeable_stocks(day, ['B'], side='hold', **opts) == ['B']
+            # Without fallback price, missing daily row remains excluded even for hold.
+            assert provider.filter_tradeable_stocks(day, ['B'], side='hold', execution_price_field='close') == []

@@ -210,14 +210,17 @@ class AShareMicrostructure:
         return state
 
     @_with_schema_cache
-    def resolve_daily_status(self, session_id: str, instrument_id: str) -> tuple[bool, bool, bool]:
-        """Resolve ``(limits_ok, paused_known, halted)`` for one ``(session_id, instrument_id)``."""
-        prices = self._daily(PRICE_TABLES['1d'], ('high_limit', 'low_limit', 'paused'), instrument_id, [session_id])
+    def resolve_daily_status(self, session_id: str, instrument_id: str) -> tuple[bool, bool, bool, bool]:
+        """Resolve ``(limits_ok, paused_known, halted, bar_present)`` for one ``(session_id, instrument_id)``."""
+        prices = self._daily(
+            PRICE_TABLES['1d'], ('close', 'high_limit', 'low_limit', 'paused'), instrument_id, [session_id],
+        )
+        bar_present = session_id in prices.index
         hi = _filled_float(pd.to_numeric(prices['high_limit'].reindex([session_id]), errors='coerce').to_numpy())[0]
         lo = _filled_float(pd.to_numeric(prices['low_limit'].reindex([session_id]), errors='coerce').to_numpy())[0]
         limits_ok = bool(np.isfinite(hi) and np.isfinite(lo))
         state = int(self._resolve_daily_pause_state(prices.paused, instrument_id, [session_id]).iloc[0])
-        return limits_ok, state != _PAUSE_UNKNOWN, state == _PAUSE_TRUE
+        return limits_ok, state != _PAUSE_UNKNOWN, state == _PAUSE_TRUE, bar_present
 
     def _minute_price(self, timestamps: pd.Series, instrument: str, *, field: str = 'close') -> pd.Series:
         table = PRICE_TABLES['5min']
@@ -358,29 +361,30 @@ class AShareMicrostructure:
         pause_state = sids.map(daily_pause_map).fillna(_PAUSE_UNKNOWN).to_numpy(dtype=np.int8)
         st = self._daily('historical_st_daily', ('is_st',), instrument_id, days).is_st if exclude_st else pd.Series(dtype=object)
 
-        intraday_halted = np.zeros(len(grid_frame), dtype=bool)
-        if 'paused' in grid_frame:
-            intraday_halted |= _paused_flags(grid_frame['paused']).to_numpy(dtype=bool)
-        elif table_exists(self.connection, PRICE_TABLES['5min']):
-            minute_mask: np.ndarray | None = None
-            minute_ts: pd.Series | None = None
-            if 'bar_frequency' in grid_frame:
-                freqs = grid_frame['bar_frequency'].fillna('').astype(str)
-                minute_mask = freqs.isin(('5m', '5min')).to_numpy(dtype=bool)
+        minute_mask: np.ndarray | None = None
+        minute_ts: pd.Series | None = None
+        if 'bar_frequency' in grid_frame:
+            freqs = grid_frame['bar_frequency'].fillna('').astype(str)
+            minute_mask = freqs.isin(('5m', '5min')).to_numpy(dtype=bool)
+            if minute_mask.any():
+                ts_col = 'bar_timestamp_utc' if 'bar_timestamp_utc' in grid_frame else (
+                    'timestamp_utc' if 'timestamp_utc' in grid_frame else None
+                )
+                if ts_col is not None:
+                    minute_ts = grid_frame.loc[minute_mask, ts_col]
+        else:
+            key_ts = _bar_key_timestamps(grid_frame)
+            if key_ts is not None:
+                closes = self.calendar.bar_grid('1d', min(days), max(days)).set_index('session_id').timestamp_utc
+                minute_mask = (~key_ts.eq(sids.map(closes))).to_numpy(dtype=bool)
                 if minute_mask.any():
-                    ts_col = 'bar_timestamp_utc' if 'bar_timestamp_utc' in grid_frame else (
-                        'timestamp_utc' if 'timestamp_utc' in grid_frame else None
-                    )
-                    if ts_col is not None:
-                        minute_ts = grid_frame.loc[minute_mask, ts_col]
-            else:
-                key_ts = _bar_key_timestamps(grid_frame)
-                if key_ts is not None:
-                    closes = self.calendar.bar_grid('1d', min(days), max(days)).set_index('session_id').timestamp_utc
-                    minute_mask = (~key_ts.eq(sids.map(closes))).to_numpy(dtype=bool)
-                    if minute_mask.any():
-                        minute_ts = key_ts.loc[minute_mask]
-            if minute_ts is not None and minute_mask is not None:
+                    minute_ts = key_ts.loc[minute_mask]
+
+        intraday_halted = np.zeros(len(grid_frame), dtype=bool)
+        if minute_mask is not None and minute_mask.any():
+            if 'paused' in grid_frame:
+                intraday_halted[minute_mask] |= _paused_flags(grid_frame.loc[minute_mask, 'paused']).to_numpy(dtype=bool)
+            elif minute_ts is not None and table_exists(self.connection, PRICE_TABLES['5min']):
                 minute_paused = self._minute_price(minute_ts, instrument_id, field='paused').eq(True).fillna(False)
                 intraday_halted[minute_mask] |= minute_paused.to_numpy(dtype=bool)
         pause_state = np.where(intraday_halted, _PAUSE_TRUE, pause_state)
@@ -582,6 +586,7 @@ class AShareMicrostructure:
             'buy_ok': buy_ok, 'sell_ok': sell_ok, 'both_ok': buy_ok & sell_ok,
             'hold_ok': valid.copy(), 'non_st': non_st,
             'raw_px_valid': raw_px_valid, 'limits_ok': limits_ok,
+            'bar_present': bar_present,
             'paused_known': paused_known, 'halted': halted,
             'st_hist': st_hist, 'fallback_limits': fallback_limits,
         }
