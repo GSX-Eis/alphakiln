@@ -1909,3 +1909,27 @@ def test_missing_daily_row_keeps_hold_with_raw_fallback(_ashare_jan2026_calendar
             assert provider.filter_tradeable_stocks(day, ['B'], side='hold', **opts) == ['B']
             # Without fallback price, missing daily row remains excluded even for hold.
             assert provider.filter_tradeable_stocks(day, ['B'], side='hold', execution_price_field='close') == []
+
+
+def test_minute_bar_without_limits_cannot_use_daily_hold_exception(_ashare_jan2026_calendar):
+    """NERE-3882 R2 P1 (I6): 5min bar with NULL limits cannot inherit the daily missing-row fallback hold exception."""
+    from factor_synthesis.vectorbt_adapter.slot_provider import SlotDataProvider
+
+    day, nxt = DATES[:2]
+    with duckdb.connect(':memory:') as conn:
+        declare_market_db(conn, 'cn_equity')
+        conn.execute(_DAILY_DDL)
+        conn.execute("INSERT INTO price_data_daily VALUES ('B', ?, 10, 10.5, 9.5, 10, 100, 1000, 1, 11, 9, 0)", [nxt])
+        conn.execute(
+            'CREATE TABLE price_data_5m AS SELECT * REPLACE (CAST(date AS TIMESTAMP) AS date) '
+            'FROM price_data_daily WHERE FALSE'
+        )
+        conn.execute(
+            "INSERT INTO price_data_5m VALUES ('B', '2026-01-06 10:25:00', "
+            '10, 10.5, 9.5, 10, 100, 1000, 1, NULL, NULL, 0)'
+        )
+        slot = build_jq_ashare_local(conn, start=day, end=nxt, calendar=_ashare_jan2026_calendar)
+        provider = SlotDataProvider(slot=slot, frequency='5min')
+        assert provider.filter_tradeable_stocks(
+            f'{day} 02:20Z', ['B'], side='hold', execution_price_field='close',
+        ) == []

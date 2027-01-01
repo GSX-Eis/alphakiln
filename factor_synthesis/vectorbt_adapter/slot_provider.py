@@ -1317,13 +1317,14 @@ class SlotDataProvider:
         is_ashare: bool,
         has_limit_cols: bool,
         is_non_st: bool,
+        exec_px_from_df: bool = False,
     ) -> Dict[str, bool]:
         if is_ashare:
             resolve_status = getattr(slot.microstructure, "resolve_daily_status", None)
             if callable(resolve_status):
                 session_id = str(row_grid["session_id"].iloc[0])
                 limits_ok, paused_known, _halted, bar_present = resolve_status(session_id, stock)
-                hold_limits_ok = bool(limits_ok or not bar_present)
+                hold_limits_ok = bool(limits_ok or (exec_px_from_df and bar is None and not bar_present))
             else:
                 limits_ok = True
                 paused_known = True
@@ -1512,6 +1513,7 @@ class SlotDataProvider:
                     is_ashare=is_ashare,
                     has_limit_cols=has_limit_cols,
                     is_non_st=stock in non_st_set,
+                    exec_px_from_df=exec_px_from_df,
                 )
                 local_states[stock] = state
                 if row_cache is not None and not is_df_dependent:
