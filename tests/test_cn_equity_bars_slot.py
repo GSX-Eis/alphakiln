@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from collections.abc import Sequence
 from datetime import date, datetime, timezone
 from pathlib import Path
 import shutil
@@ -5796,4 +5797,315 @@ def test_nere3733_native_schema_one_shot_iterables(tmp_path: Path, case: str) ->
             probe_boolean_field_status(ro, "st_dup", "flag", day, iter(["A"]))
         with pytest.raises(NativeSchemaError, match=NATIVE_JOIN_KEY_DUPLICATE):
             probe_boolean_field_status(ro, "st_dup", "flag", day, ["A"])
+
+
+# ---------------------------------------------------------------------------
+# NERE-3854 (NERE-3850·Sub1): Native index_bars_1d session_close reader
+# ---------------------------------------------------------------------------
+def _make_index_bars_db(
+    base_mini_db: Path,
+    dst: Path,
+    *,
+    key_col: str = "index_code",
+    index_id: str = "000300.XSHG",
+    extra_sqls: Sequence[tuple[str, list[object]]] = (),
+) -> Path:
+    db = _clone_db(base_mini_db, dst)
+    with duckdb.connect(str(db)) as conn:
+        if key_col != "index_code":
+            conn.execute("DROP TABLE main.index_bars_1d")
+            conn.execute(
+                f"CREATE TABLE main.index_bars_1d ("
+                f"{key_col} VARCHAR, trade_date DATE, open DOUBLE, high DOUBLE, low DOUBLE, "
+                f"close DOUBLE, volume DOUBLE, source VARCHAR DEFAULT 'synthetic', data_version VARCHAR DEFAULT 'v1')"
+            )
+        rows = [
+            (index_id, d, 3000.0 + 10.0 * i - 5.0, 3000.0 + 10.0 * i + 8.0, 3000.0 + 10.0 * i - 8.0,
+             3000.0 + 10.0 * i, 1_000_000.0 + 1_000.0 * i)
+            for i, d in enumerate(OPEN_DAYS)
+        ]
+        conn.executemany(
+            f"INSERT INTO main.index_bars_1d ({key_col}, trade_date, open, high, low, close, volume) "
+            f"VALUES (?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        for query, params in extra_sqls:
+            conn.execute(query, params)
+    return db
+
+
+def test_nere3854_c5_manifest_aux_isolation_and_grid_contract(base_mini_db: Path, base_calendar, tmp_path: Path) -> None:
+    """NERE-3854 C5: index_bars_1d is session_close, aux_read=false, and independent of stock instrument_id."""
+    from utils.slots.datasets import resolve_slot_dataset_manifest
+
+    manifest = resolve_slot_dataset_manifest("cn_equity_bars", repo_root=ROOT)
+    spec = manifest.get("index_bars_1d")
+    assert spec.aux_read is False
+    assert spec.clock is not None and spec.clock.kind == "session_close"
+    assert spec.clock.columns == ("trade_date",)
+    assert spec.clock.instrument == ("instrument_id", "index_code")
+
+    db = _make_index_bars_db(base_mini_db, tmp_path / "idx_c5.duckdb")
+    with _open_ro(db) as conn:
+        slot = build_cn_equity_bars(conn, calendar=base_calendar)
+        bare_grid = slot.calendar.bar_grid("1d")
+        stock_grid = pd.concat(
+            [bare_grid.assign(instrument_id="000001.XSHE"), bare_grid.assign(instrument_id="600000.XSHG")],
+            ignore_index=True,
+        )
+        with pytest.raises(MissingNativeFieldError) as exc_info:
+            slot.read_aux_features(stock_grid, features=["index_bars_1d.close"])
+        assert exc_info.value.table == "index_bars_1d"
+        assert exc_info.value.reason == "table_not_aux_readable"
+
+        out_bare = slot.aux_features.read_index_bars(bare_grid, index_id="000300.XSHG", fields=("close", "open"))
+        out_stock = slot.aux_features.read_index_bars(stock_grid, index_id="000300.XSHG", fields=("close", "open"))
+        pd.testing.assert_frame_equal(out_bare, out_stock)
+        assert list(out_bare.columns) == ["index_id", "timestamp_utc", "session_id", "available_at_utc", "close", "open"]
+        assert len(out_bare) == len(OPEN_DAYS)
+        assert (out_bare["index_id"] == "000300.XSHG").all()
+        assert str(out_bare["timestamp_utc"].dtype) == "datetime64[ns, UTC]"
+        assert str(out_bare["available_at_utc"].dtype) == "datetime64[ns, UTC]"
+
+        empty_out = slot.aux_features.read_index_bars(bare_grid.iloc[:0], index_id="000300.XSHG", fields=("close",))
+        assert empty_out.empty
+        assert list(empty_out.columns) == ["index_id", "timestamp_utc", "session_id", "available_at_utc", "close"]
+        assert str(empty_out["timestamp_utc"].dtype) == "datetime64[ns, UTC]"
+        assert str(empty_out["available_at_utc"].dtype) == "datetime64[ns, UTC]"
+
+
+@pytest.mark.parametrize("freq", ["1d", "5min"])
+@pytest.mark.parametrize("mutation", ["shock_1e6", "null_future", "delete_future", "conflict_future"])
+def test_nere3854_c1_i1_index_bars_prefix_invariance(
+    base_mini_db: Path, base_calendar, tmp_path: Path, freq: str, mutation: str,
+) -> None:
+    """NERE-3854 C1 (I1): truncating grid to T1 and mutating trade_date > T1 preserves t <= T1 byte-for-byte."""
+    t1 = date(2026, 1, 9)
+    t1_close = pd.Timestamp("2026-01-09T07:00:00Z")
+    mut_sql: dict[str, tuple[str, list[object]]] = {
+        "shock_1e6": ("UPDATE main.index_bars_1d SET close = 1e6 WHERE trade_date > ?", [t1]),
+        "null_future": ("UPDATE main.index_bars_1d SET close = NULL WHERE trade_date > ?", [t1]),
+        "delete_future": ("DELETE FROM main.index_bars_1d WHERE trade_date > ?", [t1]),
+        "conflict_future": (
+            "INSERT INTO main.index_bars_1d (index_code, trade_date, open, high, low, close, volume) "
+            "VALUES ('000300.XSHG', DATE '2026-01-12', 1.0, 2.0, 0.5, 999999.0, 1.0)",
+            [],
+        ),
+    }
+    clean_db = _make_index_bars_db(base_mini_db, tmp_path / f"idx_clean_{freq}_{mutation}.duckdb")
+    mut_db = _make_index_bars_db(base_mini_db, tmp_path / f"idx_mut_{freq}_{mutation}.duckdb", extra_sqls=(mut_sql[mutation],))
+
+    with _open_ro(clean_db) as c_clean, _open_ro(mut_db) as c_mut:
+        s_clean = build_cn_equity_bars(c_clean, calendar=base_calendar)
+        s_mut = build_cn_equity_bars(c_mut, calendar=base_calendar)
+        start_s = "2026-01-06" if freq == "5min" else "2026-01-05"
+        full_grid = s_clean.calendar.bar_grid(freq, start_s, "2026-01-16")
+        trunc_grid = full_grid.loc[full_grid["timestamp_utc"] <= t1_close].reset_index(drop=True)
+
+        full_out = s_clean.aux_features.read_index_bars(full_grid, index_id="000300.XSHG")
+        expected_prefix = full_out.loc[full_out["timestamp_utc"] <= t1_close].reset_index(drop=True)
+        trunc_out = s_clean.aux_features.read_index_bars(trunc_grid, index_id="000300.XSHG")
+        mut_out = s_mut.aux_features.read_index_bars(trunc_grid, index_id="000300.XSHG")
+
+        pd.testing.assert_frame_equal(trunc_out, expected_prefix)
+        pd.testing.assert_frame_equal(mut_out, expected_prefix)
+
+
+def test_nere3854_c2_i1_i2_intraday_session_close_boundary(base_mini_db: Path, base_calendar, tmp_path: Path) -> None:
+    """NERE-3854 C2 (I1+I2): intraday 09:35..14:55 CST uses D-1 close; 15:00 CST uses D close."""
+    d_day = date(2026, 1, 9)
+    db = _make_index_bars_db(
+        base_mini_db,
+        tmp_path / "idx_c2.duckdb",
+        extra_sqls=(("UPDATE main.index_bars_1d SET close = 1e6 WHERE trade_date = ?", [d_day]),),
+    )
+    # End-labeled 5min timestamps: 09:35..11:30 CST and 13:05..15:00 CST.
+    morning = pd.date_range("2026-01-09 09:35", "2026-01-09 11:30", freq="5min", tz="Asia/Shanghai")
+    afternoon = pd.date_range("2026-01-09 13:05", "2026-01-09 15:00", freq="5min", tz="Asia/Shanghai")
+    all_ts = morning.append(afternoon).tz_convert("UTC")
+    grid = pd.DataFrame({"timestamp_utc": all_ts, "session_id": "2026-01-09"})
+
+    with _open_ro(db) as conn:
+        slot = build_cn_equity_bars(conn, calendar=base_calendar)
+        out = slot.aux_features.read_index_bars(grid, index_id="000300.XSHG")
+        close_d_prev = pd.Timestamp("2026-01-08T07:00:00Z")
+        close_d = pd.Timestamp("2026-01-09T07:00:00Z")
+        intraday_rows = out.loc[out["timestamp_utc"] < close_d]
+        eod_rows = out.loc[out["timestamp_utc"] == close_d]
+        assert len(intraday_rows) == 47 and len(eod_rows) == 1
+        assert (intraday_rows["available_at_utc"] == close_d_prev).all()
+        assert (intraday_rows["close"] == 3020.0).all()  # 2026-01-08 is OPEN_DAYS[2] -> 3020.0
+        assert eod_rows["available_at_utc"].iloc[0] == close_d
+        assert eod_rows["close"].iloc[0] == 1e6
+
+    # Same-day NULL or duplicate conflict on D must NOT affect intraday-only 09:35..14:55 CST grid.
+    db_same_day_null = _make_index_bars_db(
+        base_mini_db,
+        tmp_path / "idx_c2_null_same_day.duckdb",
+        extra_sqls=(("UPDATE main.index_bars_1d SET close = NULL WHERE trade_date = ?", [d_day]),),
+    )
+    intraday_only = grid.loc[grid["timestamp_utc"] < pd.Timestamp("2026-01-09T07:00:00Z")].reset_index(drop=True)
+    with _open_ro(db_same_day_null) as conn:
+        slot_n = build_cn_equity_bars(conn, calendar=base_calendar)
+        out_n = slot_n.aux_features.read_index_bars(intraday_only, index_id="000300.XSHG")
+        assert (out_n["available_at_utc"] == pd.Timestamp("2026-01-08T07:00:00Z")).all()
+        assert (out_n["close"] == 3020.0).all()
+
+
+def test_nere3854_c3_i2_holiday_weekend_ghost_free_and_narrow_calendar(
+    base_mini_db: Path, base_calendar, tmp_path: Path,
+) -> None:
+    """NERE-3854 C3 (I2): holiday/weekend rows in index_bars_1d yield zero ghost bars and cross-holiday pullback."""
+    db = _make_index_bars_db(
+        base_mini_db,
+        tmp_path / "idx_c3.duckdb",
+        extra_sqls=(
+            ("INSERT INTO main.index_bars_1d (index_code, trade_date, open, high, low, close, volume) "
+             "VALUES ('000300.XSHG', DATE '2026-01-07', 9e5, 9e5, 9e5, 9e5, 1.0), "
+             "('000300.XSHG', DATE '2026-01-10', 8e5, 8e5, 8e5, 8e5, 1.0), "
+             "('000300.XSHG', DATE '2026-01-11', 7e5, 7e5, 7e5, 7e5, 1.0)", []),
+        ),
+    )
+    open_set = {d.isoformat() for d in OPEN_DAYS}
+    closed_set = {d.isoformat() for d in CLOSED_DAYS}
+    with _open_ro(db) as conn:
+        slot = build_cn_equity_bars(conn, calendar=base_calendar)
+        g1d = slot.calendar.bar_grid("1d")
+        out_1d = slot.aux_features.read_index_bars(g1d, index_id="000300.XSHG")
+        assert set(out_1d["session_id"]) == open_set
+        assert set(out_1d["session_id"]).isdisjoint(closed_set)
+        assert out_1d["close"].max() < 4000.0
+
+        # 5min across lunch break, Wed holiday (2026-01-07), and weekend (2026-01-10..11).
+        g5m = slot.calendar.bar_grid("5min", "2026-01-08", "2026-01-12")
+        out_5m = slot.aux_features.read_index_bars(g5m, index_id="000300.XSHG")
+        assert len(out_5m) == 3 * 48
+        assert set(out_5m["session_id"]) == {"2026-01-08", "2026-01-09", "2026-01-12"}
+        # Thu 2026-01-08 intraday pulls back across Wed holiday to Tue 2026-01-06 close (OPEN_DAYS[1] -> 3010.0).
+        thu = out_5m.loc[out_5m["session_id"] == "2026-01-08"]
+        assert (thu["available_at_utc"] == pd.Timestamp("2026-01-06T07:00:00Z")).all()
+        assert (thu["close"] == 3010.0).all()
+        # Mon 2026-01-12 intraday pulls back across weekend to Fri 2026-01-09 close (OPEN_DAYS[3] -> 3030.0).
+        mon = out_5m.loc[out_5m["session_id"] == "2026-01-12"]
+        assert (mon["available_at_utc"] == pd.Timestamp("2026-01-09T07:00:00Z")).all()
+        assert (mon["close"] == 3030.0).all()
+
+        # Narrow calendar starting on 2026-01-08 still resolves prior session 2026-01-06 via wide calendar.
+        narrow = build_cn_equity_bars(conn, start="2026-01-08")
+        out_narrow = narrow.aux_features.read_index_bars(
+            g5m.loc[g5m["session_id"] == "2026-01-08"].iloc[:2], index_id="000300.XSHG",
+        )
+        assert (out_narrow["available_at_utc"] == pd.Timestamp("2026-01-06T07:00:00Z")).all()
+        assert (out_narrow["close"] == 3010.0).all()
+
+
+@pytest.mark.parametrize(
+    ("case_id", "expected_exc"),
+    [
+        ("missing_day_1d", MissingNativeFieldError),
+        ("missing_prior_day_5min", MissingNativeFieldError),
+        ("null_close", MissingNativeFieldError),
+        ("inf_close", MissingNativeFieldError),
+        ("unknown_index_id", MissingNativeFieldError),
+        ("missing_table", MissingNativeFieldError),
+        ("missing_column", MissingNativeFieldError),
+        ("missing_prior_session_first_day", MissingNativeFieldError),
+        ("non_trading_grid_session", MissingNativeFieldError),
+        ("duplicate_conflict", ValueError),
+        ("invalid_index_id_empty", ValueError),
+        ("invalid_index_id_ws", ValueError),
+        ("invalid_fields_empty", ValueError),
+        ("invalid_fields_str", ValueError),
+        ("invalid_fields_reserved", ValueError),
+        ("naive_timestamp_utc", ValueError),
+    ],
+)
+def test_nere3854_c4_fail_closed_errors(
+    base_mini_db: Path, base_calendar, tmp_path: Path, case_id: str, expected_exc: type[Exception],
+) -> None:
+    """NERE-3854 C4: missing day/null/inf/unknown key/conflict/invalid args fail closed with zero forward-fill."""
+    extra_sqls: list[tuple[str, list[object]]] = []
+    if case_id == "missing_day_1d":
+        extra_sqls.append(("DELETE FROM main.index_bars_1d WHERE trade_date = DATE '2026-01-08'", []))
+    elif case_id == "missing_prior_day_5min":
+        extra_sqls.append(("DELETE FROM main.index_bars_1d WHERE trade_date = DATE '2026-01-06'", []))
+    elif case_id == "null_close":
+        extra_sqls.append(("UPDATE main.index_bars_1d SET close = NULL WHERE trade_date = DATE '2026-01-08'", []))
+    elif case_id == "inf_close":
+        extra_sqls.append(("UPDATE main.index_bars_1d SET close = 'inf'::DOUBLE WHERE trade_date = DATE '2026-01-08'", []))
+    elif case_id == "missing_table":
+        extra_sqls.append(("DROP TABLE main.index_bars_1d", []))
+    elif case_id == "duplicate_conflict":
+        extra_sqls.append((
+            "INSERT INTO main.index_bars_1d (index_code, trade_date, open, high, low, close, volume) "
+            "VALUES ('000300.XSHG', DATE '2026-01-08', 3000.0, 3010.0, 2990.0, 3999.0, 100.0)",
+            [],
+        ))
+
+    db = _make_index_bars_db(base_mini_db, tmp_path / f"idx_c4_{case_id}.duckdb", extra_sqls=extra_sqls)
+    with _open_ro(db) as conn:
+        slot = build_cn_equity_bars(conn, calendar=base_calendar)
+        grid = slot.calendar.bar_grid("1d", "2026-01-05", "2026-01-09")
+        index_id: object = "000300.XSHG"
+        fields: object = ("close",)
+        if case_id == "missing_prior_day_5min":
+            grid = slot.calendar.bar_grid("5min", "2026-01-08", "2026-01-08").iloc[:2]
+        elif case_id == "unknown_index_id":
+            index_id = "999999.XSHG"
+        elif case_id == "missing_column":
+            fields = ("nonexistent_col",)
+        elif case_id == "missing_prior_session_first_day":
+            grid = slot.calendar.bar_grid("5min", "2026-01-05", "2026-01-05").iloc[:2]
+        elif case_id == "non_trading_grid_session":
+            grid = pd.DataFrame({"timestamp_utc": [pd.Timestamp("2026-01-07T07:00:00Z")], "session_id": ["2026-01-07"]})
+        elif case_id == "invalid_index_id_empty":
+            index_id = ""
+        elif case_id == "invalid_index_id_ws":
+            index_id = " 000300.XSHG"
+        elif case_id == "invalid_fields_empty":
+            fields = ()
+        elif case_id == "invalid_fields_str":
+            fields = "close"
+        elif case_id == "invalid_fields_reserved":
+            fields = ("index_id",)
+        elif case_id == "naive_timestamp_utc":
+            grid = grid.assign(timestamp_utc=grid["timestamp_utc"].dt.tz_localize(None))
+
+        with pytest.raises(expected_exc):
+            slot.aux_features.read_index_bars(grid, index_id=index_id, fields=fields)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("key_col", ["instrument_id", "index_code"])
+def test_nere3854_c6_dual_physical_key_columns(base_mini_db: Path, base_calendar, tmp_path: Path, key_col: str) -> None:
+    """NERE-3854 C6: read_index_bars supports both instrument_id and index_code physical key schemas."""
+    db = _make_index_bars_db(base_mini_db, tmp_path / f"idx_c6_{key_col}.duckdb", key_col=key_col)
+    with _open_ro(db) as conn:
+        slot = build_cn_equity_bars(conn, calendar=base_calendar)
+        g1d = slot.calendar.bar_grid("1d")
+        out = slot.aux_features.read_index_bars(g1d, index_id="000300.XSHG", fields=("open", "close", "close"))
+        assert list(out.columns) == ["index_id", "timestamp_utc", "session_id", "available_at_utc", "open", "close"]
+        assert (out["index_id"] == "000300.XSHG").all()
+        assert out["close"].tolist() == [3000.0 + 10.0 * i for i in range(len(OPEN_DAYS))]
+
+
+@pytest.mark.parametrize("scale_k", [0.01, 3.7, 100.0])
+def test_nere3854_c7_i7_index_scale_invariance(base_mini_db: Path, base_calendar, tmp_path: Path, scale_k: float) -> None:
+    """NERE-3854 C7 (I7): scaling index close by k > 0 preserves dimensionless returns and NaN mask."""
+    db_base = _make_index_bars_db(base_mini_db, tmp_path / f"idx_c7_base_{scale_k}.duckdb")
+    db_scaled = _make_index_bars_db(
+        base_mini_db,
+        tmp_path / f"idx_c7_scaled_{scale_k}.duckdb",
+        extra_sqls=((
+            "UPDATE main.index_bars_1d SET open=open*?, high=high*?, low=low*?, close=close*?, volume=volume/?",
+            [scale_k, scale_k, scale_k, scale_k, scale_k],
+        ),),
+    )
+    with _open_ro(db_base) as c_base, _open_ro(db_scaled) as c_scaled:
+        s_base = build_cn_equity_bars(c_base, calendar=base_calendar)
+        s_scaled = build_cn_equity_bars(c_scaled, calendar=base_calendar)
+        g1d = s_base.calendar.bar_grid("1d")
+        r_base = s_base.aux_features.read_index_bars(g1d, index_id="000300.XSHG")["close"].pct_change()
+        r_scaled = s_scaled.aux_features.read_index_bars(g1d, index_id="000300.XSHG")["close"].pct_change()
+        assert r_base.isna().tolist() == r_scaled.isna().tolist()
+        np.testing.assert_allclose(r_base.dropna().to_numpy(), r_scaled.dropna().to_numpy(), rtol=1e-12, atol=1e-12)
 
