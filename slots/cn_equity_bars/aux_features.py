@@ -59,6 +59,22 @@ def _resolve_report_date_col(schema: str, rel: str, cols: dict[str, str]) -> str
     return None
 
 
+def _apply_report_period_visibility(events: pd.DataFrame, *, cutoff_utc: pd.Timestamp) -> pd.DataFrame:
+    """Enforce ``report_date <= bar_local_day`` alongside disclosure visibility on every Bar."""
+    if events.empty or '_rev_report_date' not in events.columns:
+        return events
+    rep_days = pd.to_datetime(events['_rev_report_date'], errors='coerce').dt.normalize()
+    rep_utc = rep_days.dt.tz_localize(TIMEZONE, nonexistent='shift_forward', ambiguous=False).dt.tz_convert('UTC').astype('datetime64[ns, UTC]')
+    valid = rep_utc.notna()
+    out = events.loc[valid].copy()
+    if out.empty:
+        return out
+    out['_rev_report_date'] = rep_days.loc[valid]
+    rep_valid = rep_utc.loc[valid]
+    out['available_at_utc'] = out['available_at_utc'].where(out['available_at_utc'] >= rep_valid, rep_valid).astype('datetime64[ns, UTC]')
+    return out.loc[out['available_at_utc'].le(cutoff_utc)].reset_index(drop=True)
+
+
 def _parse_utc_timestamps(series: pd.Series) -> pd.Series:
     if isinstance(series.dtype, pd.DatetimeTZDtype):
         if series.isna().any():
@@ -253,6 +269,7 @@ class CnEquityAuxFeatures:
                 merged = base.merge(ev[['instrument_id', '_eff_day', 'available_at_utc', *aliases]], left_on=['instrument_id', 'session_id'], right_on=['instrument_id', '_eff_day'], how='left', validate='many_to_one')
                 part = merged.loc[merged['available_at_utc'].notna(), [*BAR_KEYS, 'available_at_utc', *aliases]].rename(columns={f'_f{i}': out for i, out in enumerate(fmap)})
             else:
+                events = _apply_report_period_visibility(events, cutoff_utc=cutoff)
                 part = align_pit_events_to_grid(base, events, value_columns=list(aliases), revision_columns=rev_cols).rename(columns={f'_f{i}': out for i, out in enumerate(fmap)})
             parts.append(part)
         if len(parts) == 1:

@@ -6477,3 +6477,71 @@ def test_nere3856_c6_minimal_table_missing_filter_columns(base_calendar, table: 
             reader.read_pit_financial_events(table, ["000001.XSHE"], [field], as_of_utc=cutoff, report_type=1)
         assert exc_type.value.field == "report_type"
 
+
+def test_indicator_aux_excludes_future_report_period(base_calendar) -> None:
+    """NERE-3856 Gate 1 R1 P0: read_aux_features enforces report_date <= bar_local_day per bar."""
+    from slots.cn_equity_bars.aux_features import CnEquityAuxFeatures
+
+    with duckdb.connect(config={"threads": 1}) as conn:
+        conn.execute(
+            "CREATE TABLE fundamental_indicator_events "
+            "(instrument_id VARCHAR, stat_date DATE, pub_date DATE, roe DOUBLE)"
+        )
+        conn.execute(
+            "INSERT INTO fundamental_indicator_events VALUES "
+            "('A', '2025-12-31', '2026-01-08', 0.1), "
+            "('A', '2026-03-31', '2026-01-08', 0.9)"
+        )
+        grid = base_calendar.bar_grid("1d", "2026-01-09", "2026-01-09")
+        grid = grid.assign(instrument_id="A")
+        feature = "fundamental_indicator_events.roe"
+        reader = CnEquityAuxFeatures(conn, base_calendar)
+        result = reader.read_aux_features(grid, features=[feature])
+        assert result[feature].tolist() == pytest.approx([0.1])
+
+
+@pytest.mark.parametrize(
+    ("table", "date_col", "val_col"),
+    [
+        ("fundamental_indicator_events", "stat_date", "roe"),
+        ("fundamental_income_events", "report_date", "net_profit"),
+    ],
+)
+def test_nere3856_r1_aux_report_period_per_bar_visibility_and_tie_break(
+    base_calendar, table: str, date_col: str, val_col: str,
+) -> None:
+    """NERE-3856 R1 P0 companion: per-bar report_date <= local_day across multi-day grid with deterministic visible tie-break."""
+    from slots.cn_equity_bars.aux_features import CnEquityAuxFeatures
+
+    feature = f"{table}.{val_col}"
+    with duckdb.connect(config={"threads": 1}) as conn:
+        conn.execute(
+            f"CREATE TABLE main.{table} (instrument_id VARCHAR, {date_col} DATE, pub_date DATE, {val_col} DOUBLE)"
+        )
+        conn.executemany(
+            f"INSERT INTO main.{table} VALUES (?, ?, ?, ?)",
+            [
+                ("A", date(2025, 9, 30), date(2026, 1, 8), 0.05),
+                ("A", date(2025, 12, 31), date(2026, 1, 8), 0.10),
+                ("A", date(2026, 3, 31), date(2026, 1, 8), 0.90),
+            ],
+        )
+        reader = CnEquityAuxFeatures(conn, base_calendar)
+        multi_grid = pd.DataFrame(
+            {
+                "instrument_id": ["A", "A"],
+                "timestamp_utc": pd.to_datetime(["2026-01-09T07:00:00Z", "2026-04-01T07:00:00Z"], utc=True),
+                "session_id": ["2026-01-09", "2026-04-01"],
+            }
+        )
+        out = reader.read_aux_features(multi_grid, features=[feature])
+        assert out[feature].tolist() == pytest.approx([0.10, 0.90])
+
+        # Future report period conflict must not break historical bar prefix (I1).
+        conn.execute(f"INSERT INTO main.{table} VALUES ('A', DATE '2026-03-31', DATE '2026-01-08', 0.95)")
+        hist_grid = base_calendar.bar_grid("1d", "2026-01-09", "2026-01-09").assign(instrument_id="A")
+        out_hist = reader.read_aux_features(hist_grid, features=[feature])
+        assert out_hist[feature].tolist() == pytest.approx([0.10])
+        with pytest.raises(ValueError, match="Ambiguous PIT revision"):
+            reader.read_aux_features(multi_grid, features=[feature])
+
