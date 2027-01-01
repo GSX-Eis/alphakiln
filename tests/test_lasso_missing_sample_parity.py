@@ -1007,12 +1007,13 @@ def test_empty_early_fold_fails_without_recutting():
         run_lasso_synthesis(_synthesizer(), panel, labels, str(days[0].date()), str(days[25].date()), cfg)
 
 
-def test_nested_pair_search_does_not_inherit_final_support(monkeypatch):
+@pytest.mark.parametrize("use_cv", [True, False])
+def test_nested_pair_search_does_not_inherit_final_support(monkeypatch, use_cv):
     days, panel, labels, cfg = _selection_panel()
     panel["anchor"] = 0.1 * panel["early"]
     panel.loc[days[16:19], "early"] = np.nan
     cfg.update(
-        model_type="elasticnet", l1_ratio_range=[.5], top_k_size=1, cv_rebalance_stride=1,
+        model_type="elasticnet", lasso_use_cv=use_cv, l1_ratio_range=[.5], top_k_size=1, cv_rebalance_stride=1,
         _training_factor_names=["early", "late"],
         target_residualization={"enabled": True, "baseline_factor": "anchor",
                                 "weights": {"anchor": 1.}, "residualize_training_target": False},
@@ -1020,6 +1021,11 @@ def test_nested_pair_search_does_not_inherit_final_support(monkeypatch):
                            "complementary_pairs": 3, "block_trading_days": 2,
                            "nested_complementary_pairs": [1, 2, 3]},
     )
+    if not use_cv:
+        with pytest.raises(ValueError, match="lasso_use_cv|nested_complementary_pairs"):
+            run_lasso_synthesis(_synthesizer(), panel, labels, str(days[0].date()),
+                                str(days[25].date()), cfg)
+        return
     members = QlibLinearWrapper._ordered_bagging_members
     observed = []
 

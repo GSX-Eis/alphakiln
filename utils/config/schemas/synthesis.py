@@ -229,7 +229,10 @@ def validate_synthesis_options(config: dict[str, Any]) -> None:
         native_metric = metric == default or (model == "ridge" and metric == "r2")
         if not config.get("lasso_use_cv", True) and (not native_metric or truncate):
             raise ValueError("lasso_use_cv=False requires a native param_search_metric without truncation")
-        if config.get("support_stability", {}).get("enabled") and (
+        stability = config.get("support_stability", {})
+        if not config.get("lasso_use_cv", True) and stability.get("nested_complementary_pairs"):
+            raise ValueError("nested_complementary_pairs requires lasso_use_cv=True")
+        if stability.get("enabled") and (
             truncate or "param_search_metric" in config or "rerank_top_m" in config
         ):
             raise ValueError("support_stability owns selection and conflicts with param_search_metric or reranking")

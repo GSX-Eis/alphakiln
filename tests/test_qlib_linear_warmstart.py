@@ -710,3 +710,26 @@ def test_support_seed_fallback_and_override():
 
     assert members(7) != members(31)
     assert members(7) == members(31, random_seed=7)
+    assert members(None) == members(42)
+    assert members(0) == members(None, random_seed=0) != members(42)
+
+
+@pytest.mark.parametrize("grid", [None, [.2, 1.]])
+def test_fixed_alpha_is_valid_in_selection_record(grid):
+    from factor_synthesis.orchestration.bundle_emitter import build_lasso_selection_record
+
+    data, _ = _rank_panel()
+    cfg = dict(model_type="lasso", lasso_use_cv=False, alpha=.05)
+    if grid is not None:
+        cfg["lasso_alpha_range"] = grid
+    record = build_lasso_selection_record(QlibLinearWrapper(cfg).fit(data), cfg)
+    assert (record["alpha"], record["cv_folds"], record["alpha_invalid"]) == (.05, 0, False)
+    assert record["alpha_grid_min"] == record["alpha_grid_max"] == .05
+
+
+@pytest.mark.parametrize("grid", [[10., 1.], [0.], [np.nan], []])
+def test_fixed_alpha_rejects_invalid_configured_range(grid):
+    data, _ = _rank_panel()
+    cfg = dict(model_type="lasso", lasso_use_cv=False, alpha=.05, lasso_alpha_range=grid)
+    with pytest.raises(ValueError, match="lasso_alpha_range"):
+        QlibLinearWrapper(cfg).fit(data)

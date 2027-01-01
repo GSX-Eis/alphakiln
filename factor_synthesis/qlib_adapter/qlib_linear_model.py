@@ -74,6 +74,13 @@ def _regularization_values(raw, name, *, allow_zero=False):
     return values
 
 
+def _validated_alpha_range(raw) -> np.ndarray:
+    values = _regularization_values(raw, "lasso_alpha_range")
+    if len(values) == 2 and values[0] >= values[1]:
+        raise ValueError("lasso_alpha_range must be strictly increasing")
+    return values
+
+
 def _resolve_alpha_grid(cfg: dict, logger: logging.Logger) -> np.ndarray:
     """
     Resolve alpha grid from config.
@@ -88,11 +95,9 @@ def _resolve_alpha_grid(cfg: dict, logger: logging.Logger) -> np.ndarray:
     if raw is None:
         return np.logspace(-5, 0, n_alphas)
 
-    arr = _regularization_values(raw, "lasso_alpha_range")
+    arr = _validated_alpha_range(raw)
     if len(arr) == 2:
         lo, hi = arr
-        if lo >= hi:
-            raise ValueError("lasso_alpha_range must be strictly increasing")
         grid = np.logspace(np.log10(lo), np.log10(hi), n_alphas)
         logger.info(
             "[AlphaGrid] Generated %d alphas in [%.2e, %.2e] (log-spaced)",
@@ -352,16 +357,21 @@ class QlibLinearWrapper:
 
     def _fixed_selection(self):
         alpha = self.config.get("alpha")
-        raw = self.config.get("lasso_alpha_range") if alpha is None else [alpha]
-        values = _regularization_values(raw, "alpha or lasso_alpha_range")
-        if len(values) != 1:
+        raw = self.config.get("lasso_alpha_range")
+        values = _validated_alpha_range(raw) if raw is not None else ()
+        if alpha is not None:
+            alpha = float(_regularization_values([alpha], "alpha")[0])
+        elif len(values) == 1:
+            alpha = float(values[0])
+        else:
             raise ValueError("lasso_use_cv=False requires alpha or a single lasso_alpha_range value")
         ratios = self._effective_l1_ratios()
         if self.model_type in ("elasticnet", "quantile_elasticnet"):
             ratios = _regularization_values(ratios, "l1_ratio_range", allow_zero=True).tolist()
             if len(ratios) != 1 or ratios[0] > 1:
                 raise ValueError("lasso_use_cv=False requires one l1_ratio in [0, 1]")
-        return dict(method=self.model_type, alpha=float(values[0]), l1_ratio=ratios[0],
+        return dict(method=self.model_type, alpha=alpha, alpha_grid_min=alpha, alpha_grid_max=alpha,
+                    l1_ratio=ratios[0],
                     l1_ratio_grid=ratios, cv_folds=0, cv_metric=None, cv_score=None,
                     cv_candidate_count=0, cv_evaluated_candidate_count=0)
 
@@ -685,7 +695,8 @@ class QlibLinearWrapper:
         frequency_threshold = float(stable.get("selection_frequency", 0.8))
         pair_count = int(stable.get("complementary_pairs", 12))
         block_days = int(stable.get("block_trading_days", 20))
-        seed = int(stable.get("random_seed", cfg.get("random_state", 42)))
+        outer_seed = cfg.get("random_state")
+        seed = int(stable.get("random_seed", 42 if outer_seed is None else outer_seed))
         if aggregation == "stable_support" and (
             not 0 < frequency_threshold <= 1 or not 1 <= minimum <= maximum
         ):
