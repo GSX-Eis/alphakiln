@@ -6015,8 +6015,13 @@ def _find_panel_dynamic_pool_boundary_cutoffs(factor: Any, cutoffs: list[pd.Time
             grid = cal_days.union(norm_cuts).sort_values()
             members = _panel_members(factor, grid)
             first = next((i for i, pool in enumerate(members) if pool), len(members))
-            changed_days = {grid[i] for i in range(first, len(members) - 1) if members[i] != members[i + 1]}
-            return [ts for ts, nd in zip(cutoffs, norm_cuts) if nd in changed_days]
+            mapped: list[pd.Timestamp] = []
+            for i in range(first, len(members) - 1):
+                if members[i] != members[i + 1]:
+                    pos = int(norm_cuts.searchsorted(grid[i], side="right")) - 1
+                    if pos >= 0:
+                        mapped.append(cutoffs[pos])
+            return list(dict.fromkeys(mapped))
     members = _panel_members(factor, cut_idx)
     # A leading warmup before the first pool has no prefix universe to compare.
     first = next((i for i, pool in enumerate(members) if pool), len(members))
@@ -6214,9 +6219,11 @@ def _check_panel_reentry(
         both_close = np.isfinite(a) & np.isfinite(b) & np.isclose(a, b, rtol=rtol, atol=atol)
         return ~(both_nan | both_close)
 
+    orig_base = extract(panel)
     exit_keys = {(exit_day, stock) for exit_day, _, _, _, stock in events}
     exit_panel = evaluate(_perturb_panel_keys(frame, code, exit_keys, feat_cols))
-    sensitive_orig = changed(extract(panel), extract(exit_panel))
+    orig_exit = extract(exit_panel)
+    sensitive_orig = changed(orig_base, orig_exit)
     if not sensitive_orig.any():
         aligned = panel.reindex_like(target).where(target)
         _record_compare(
@@ -6226,64 +6233,94 @@ def _check_panel_reentry(
         )
         return
 
-    # Only check targets that actually depend on the pre-exit bar: filling the gap
-    # extinguishes pre-exit sensitivity for cross-gap compressed ops, while legitimate
-    # calendar-aligned ops (e.g. fixed lag6, rolling, EMA) retain pre-exit sensitivity.
+    # Only check targets that depend on the pre-exit bar: filling the gap extinguishes
+    # or plateaus pre-exit sensitivity for cross-gap compressed ops (including mixed
+    # stale + calendar-lag factors), while compliant calendar-aligned ops keep their
+    # sensitivity unchanged or vary continuously across the final gap slot.
     active_idx = np.flatnonzero(sensitive_orig)
     row_lookup = {key: pos for pos, key in enumerate(raw_keys.tolist())}
     is_dt_date = pd.api.types.is_datetime64_any_dtype(frame["date"])
-    filled_frame: pd.DataFrame | None = None
-    new_rows: list[dict[str, Any]] = []
-    seen_gaps: set[tuple[pd.Timestamp, str]] = set()
-    gap_spans: list[tuple[pd.Timestamp, pd.Timestamp, str]] = []
-    active_exit_keys: set[tuple[pd.Timestamp, Any]] = set()
-    for idx in active_idx:
-        exit_day, gap_days, _, entry_day, stock = events[idx]
-        active_exit_keys.add((exit_day, stock))
-        if not gap_days:
-            continue
-        s0 = gap_days[0].tz_localize(None) if gap_days[0].tzinfo is not None else gap_days[0]
-        s1 = gap_days[-1].tz_localize(None) if gap_days[-1].tzinfo is not None else gap_days[-1]
-        gap_spans.append((s0, s1, stock))
-        template_pos = row_lookup.get((entry_day, stock))
-        if template_pos is None:
-            continue
-        template = frame.iloc[template_pos]
-        for g_day in gap_days:
-            if (g_day, stock) in available or (g_day, stock) in seen_gaps:
-                continue
-            seen_gaps.add((g_day, stock))
-            existing_pos = row_lookup.get((g_day, stock))
-            if existing_pos is not None:
-                if filled_frame is None:
-                    filled_frame = frame.copy()
-                for col in feat_cols:
-                    filled_frame.iat[existing_pos, filled_frame.columns.get_loc(col)] = template[col]
-                if "observed" in filled_frame.columns:
-                    filled_frame.iat[existing_pos, filled_frame.columns.get_loc("observed")] = True
-            else:
-                row_dict = template.to_dict()
-                row_dict["date"] = g_day if is_dt_date else str(g_day.date())
-                if "observed" in frame.columns:
-                    row_dict["observed"] = True
-                new_rows.append(row_dict)
 
-    base_filled = frame if filled_frame is None else filled_frame
-    if new_rows:
-        added = pd.DataFrame(new_rows, columns=frame.columns)
-        for col in frame.columns:
-            if added[col].dtype != frame[col].dtype:
-                added[col] = added[col].astype(frame[col].dtype)
-        base_filled = pd.concat([base_filled, added], ignore_index=True)
-        base_filled = base_filled.sort_values(["date", code], kind="mergesort").reset_index(drop=True)
-        if frame.attrs:
-            base_filled.attrs = dict(frame.attrs)
-    pert_filled = _perturb_panel_keys(base_filled, code, active_exit_keys, feat_cols)
-    with _with_filled_gap_pools(factor, gap_spans):
-        filled_base_panel = evaluate(base_filled)
-        filled_pert_panel = evaluate(pert_filled)
-    sensitive_filled = changed(extract(filled_base_panel)[active_idx], extract(filled_pert_panel)[active_idx])
-    violated_idx = active_idx[~sensitive_filled]
+    def eval_gap_fill(sub_idx: np.ndarray, *, trim_last: bool = False) -> tuple[np.ndarray, np.ndarray]:
+        filled_frame: pd.DataFrame | None = None
+        new_rows: list[dict[str, Any]] = []
+        seen_gaps: set[tuple[pd.Timestamp, str]] = set()
+        gap_spans: list[tuple[pd.Timestamp, pd.Timestamp, str]] = []
+        sub_exit_keys: set[tuple[pd.Timestamp, Any]] = set()
+        for idx in sub_idx:
+            exit_day, gap_days, _, entry_day, stock = events[idx]
+            sub_exit_keys.add((exit_day, stock))
+            use_gaps = gap_days[:-1] if trim_last else gap_days
+            if not use_gaps:
+                continue
+            s0 = use_gaps[0].tz_localize(None) if use_gaps[0].tzinfo is not None else use_gaps[0]
+            s1 = use_gaps[-1].tz_localize(None) if use_gaps[-1].tzinfo is not None else use_gaps[-1]
+            gap_spans.append((s0, s1, stock))
+            template_pos = row_lookup.get((entry_day, stock))
+            if template_pos is None:
+                continue
+            template = frame.iloc[template_pos]
+            for g_day in use_gaps:
+                if (g_day, stock) in available or (g_day, stock) in seen_gaps:
+                    continue
+                seen_gaps.add((g_day, stock))
+                existing_pos = row_lookup.get((g_day, stock))
+                if existing_pos is not None:
+                    if filled_frame is None:
+                        filled_frame = frame.copy()
+                    for col in feat_cols:
+                        filled_frame.iat[existing_pos, filled_frame.columns.get_loc(col)] = template[col]
+                    if "observed" in filled_frame.columns:
+                        filled_frame.iat[existing_pos, filled_frame.columns.get_loc("observed")] = True
+                else:
+                    row_dict = template.to_dict()
+                    row_dict["date"] = g_day if is_dt_date else str(g_day.date())
+                    if "observed" in frame.columns:
+                        row_dict["observed"] = True
+                    new_rows.append(row_dict)
+        base_filled = frame if filled_frame is None else filled_frame
+        if new_rows:
+            added = pd.DataFrame(new_rows, columns=frame.columns)
+            for col in frame.columns:
+                if added[col].dtype != frame[col].dtype:
+                    added[col] = added[col].astype(frame[col].dtype)
+            base_filled = pd.concat([base_filled, added], ignore_index=True)
+            base_filled = base_filled.sort_values(["date", code], kind="mergesort").reset_index(drop=True)
+            if frame.attrs:
+                base_filled.attrs = dict(frame.attrs)
+        pert_filled = _perturb_panel_keys(base_filled, code, sub_exit_keys, feat_cols)
+        with _with_filled_gap_pools(factor, gap_spans):
+            fb = evaluate(base_filled)
+            fp = evaluate(pert_filled)
+        return extract(fb)[sub_idx], extract(fp)[sub_idx]
+
+    filled_base, filled_pert = eval_gap_fill(active_idx)
+    sensitive_filled = changed(filled_base, filled_pert)
+    violated_mask = ~sensitive_filled
+    delta_orig = orig_exit[active_idx] - orig_base[active_idx]
+    delta_filled = filled_pert - filled_base
+    has_multi_gap = np.array([len(events[i][1]) >= 2 for i in active_idx], dtype=bool)
+    ambiguous_pos = np.flatnonzero(sensitive_filled & changed(delta_orig, delta_filled) & has_multi_gap)
+    if len(ambiguous_pos) > 0:
+        amb_idx = active_idx[ambiguous_pos]
+        partial_base, partial_pert = eval_gap_fill(amb_idx, trim_last=True)
+        delta_partial = partial_pert - partial_base
+        d0, d1 = delta_orig[ambiguous_pos], delta_filled[ambiguous_pos]
+        plateau = changed(d0, delta_partial) & ~changed(delta_partial, d1)
+        b0, bp, b1 = orig_base[amb_idx], partial_base, filled_base[ambiguous_pos]
+        nonzero = (
+            np.isfinite(b0) & np.isfinite(bp) & np.isfinite(b1)
+            & (np.abs(b0) > atol) & (np.abs(bp) > atol) & (np.abs(b1) > atol)
+        )
+        rel_plateau = np.zeros(len(amb_idx), dtype=bool)
+        if nonzero.any():
+            r0 = d0[nonzero] / b0[nonzero]
+            rp = delta_partial[nonzero] / bp[nonzero]
+            r1 = d1[nonzero] / b1[nonzero]
+            rel_plateau[nonzero] = changed(r0, rp) & ~changed(rp, r1)
+        violated_mask[ambiguous_pos] |= plateau | rel_plateau
+
+    violated_idx = active_idx[violated_mask]
     if len(violated_idx) == 0:
         aligned = panel.reindex_like(target).where(target)
         _record_compare(
