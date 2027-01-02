@@ -5556,11 +5556,17 @@ def test_panel_pool_mask_preserves_completeness_flag(flag):
 
 @pytest.mark.parametrize("kind,mode,expect_reason", [
     ("lag6", "factor", None),
+    ("avg_lag6", "factor", None),
+    ("avg_lag6", "raw", None),
     ("breadth", "factor", None),
     ("lag6_over_breadth", "factor", None),
     ("lag6_over_lagged_breadth", "factor", None),
     ("drop_mixed", "factor", "dynamic_pool_reentry_mismatch"),
+    ("dropna_pct_change", "factor", "dynamic_pool_reentry_mismatch"),
+    ("dropna_roll3", "factor", "dynamic_pool_reentry_mismatch"),
     ("manual_mixed", "factor", "dynamic_pool_reentry_mismatch"),
+    ("manual_pct_change", "factor", "dynamic_pool_reentry_mismatch"),
+    ("manual_roll3", "factor", "dynamic_pool_reentry_mismatch"),
     ("mixed_lag6", "factor", "dynamic_pool_reentry_mismatch"),
     ("mixed_roll20", "factor", "dynamic_pool_reentry_mismatch"),
     ("close_ma20", "factor", None),
@@ -5575,7 +5581,7 @@ def test_panel_pool_mask_preserves_completeness_flag(flag):
     ("raw_stale_shift", "both", "dynamic_pool_reentry_mismatch"),
 ])
 def test_panel_reentry_counterfactual_and_controls(kind, mode, expect_reason):
-    """NERE-3980 CB-1/CB-2/CB-3 and R1 P0-1 regression and zero-false-positive controls."""
+    """NERE-3980 CB-1/CB-2/CB-3 and NERE-3981 G2-8 regression and zero-false-positive controls."""
     from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
 
     days = pd.bdate_range("2024-01-02", periods=22)
@@ -5598,13 +5604,21 @@ def test_panel_reentry_counterfactual_and_controls(kind, mode, expect_reason):
             x = data.pivot(index="date", columns="code", values="close").sort_index()
             if kind == "lag6":
                 return x.shift(6)
+            if kind == "avg_lag6":
+                return (x + x.shift(6)) / 2.0
             if kind in ("breadth", "lag6_over_breadth", "lag6_over_lagged_breadth"):
                 breadth = self._filter_data_by_pools(data).groupby("date").size().reindex(x.index)
                 base = x.shift(6) if kind.startswith("lag6_") else x
                 denom = breadth.shift(2) if kind == "lag6_over_lagged_breadth" else breadth.rolling(2, min_periods=1).mean()
                 return base.div(denom, axis=0)
-            if kind in ("drop_mixed", "mixed_lag6", "mixed_roll20"):
+            if kind in ("drop_mixed", "mixed_lag6", "mixed_roll20", "dropna_pct_change", "dropna_roll3"):
                 m = self._filter_data_by_pools(data).dropna(subset=["close"])
+                if kind == "dropna_pct_change":
+                    y = m.assign(v=m.groupby("code")["close"].pct_change(fill_method=None))
+                    return y.pivot(index="date", columns="code", values="v")
+                if kind == "dropna_roll3":
+                    y = m.assign(v=m.groupby("code")["close"].transform(lambda s: s.rolling(3).mean()))
+                    return y.pivot(index="date", columns="code", values="v")
                 y = m.assign(v=m.groupby("code")["close"].shift())
                 stale = y.pivot(index="date", columns="code", values="v")
                 if kind == "mixed_lag6":
@@ -5612,9 +5626,15 @@ def test_panel_reentry_counterfactual_and_controls(kind, mode, expect_reason):
                 if kind == "mixed_roll20":
                     return stale + x.rolling(20, min_periods=1).mean()
                 return stale + x.rolling(2).mean()
-            if kind == "manual_mixed":
+            if kind in ("manual_mixed", "manual_pct_change", "manual_roll3"):
                 pool = {d: self.get_stock_pool_for_date(str(d.date())) for d in x.index}
                 in_pool = data.loc[[s in pool[d] for d, s in zip(data.date, data.code)]]
+                if kind == "manual_pct_change":
+                    in_pool = in_pool.assign(v=in_pool.groupby("code")["close"].pct_change(fill_method=None))
+                    return in_pool.pivot(index="date", columns="code", values="v")
+                if kind == "manual_roll3":
+                    in_pool = in_pool.assign(v=in_pool.groupby("code")["close"].transform(lambda s: s.rolling(3).mean()))
+                    return in_pool.pivot(index="date", columns="code", values="v")
                 in_pool = in_pool.assign(prior=in_pool.groupby("code").close.shift())
                 stale = in_pool.pivot(index="date", columns="code", values="prior")
                 return stale + x.rolling(2, min_periods=1).mean()
@@ -5706,3 +5726,54 @@ def test_panel_reentry_uses_declared_sessions_when_whole_panel_is_missing(kind):
         gate = verify_factor_causality(factor, use_cache=False, causal_gate_window_years="full")
         assert gate.causal_passed is True, gate
         assert "event_cutoff:shock:2024-01-16T00:00:00:completed" not in gate.checks_performed
+
+
+@pytest.mark.parametrize("date_kind", ["timestamp", "iso_str", "py_date"])
+@pytest.mark.parametrize("attack", [False, True])
+def test_panel_reentry_date_column_dtypes_g2_8(date_kind, attack):
+    """NERE-3981 G2-8 (I4): reentry gap-row concatenation handles Timestamp, ISO str, and datetime.date without TypeError."""
+    days = pd.bdate_range("2024-01-02", periods=22)
+
+    def fmt(d: pd.Timestamp):
+        if date_kind == "iso_str":
+            return str(d.date())
+        if date_kind == "py_date":
+            return d.date()
+        return d
+
+    raw = pd.DataFrame(
+        [(fmt(d), s, float(10 + i + 30 * (s == "B")))
+         for i, d in enumerate(days) for s in "AB"
+         if not (s == "A" and 5 <= i < 10)],
+        columns=["date", "code", "close"],
+    )
+    pools = {str(days[i].date()): list(s) for i, s in [(0, "AB"), (5, "B"), (10, "AB")]}
+
+    class DateTypedPanel(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def _get_raw_data_for_factor(self):
+            # Keep raw["date"] dtype intact (Timestamp / ISO str / datetime.date) with gap rows omitted
+            # so _check_panel_reentry must synthesize & concat new_rows.
+            return raw.copy()
+
+        def calculate_factor(self, data):
+            if attack:
+                y = data.assign(v=data.groupby("code")["close"].pct_change(fill_method=None))
+                return y.pivot(index="date", columns="code", values="v").sort_index()
+            x = data.pivot(index="date", columns="code", values="close").sort_index()
+            return (x + x.shift(6)) / 2.0
+
+    factor = DateTypedPanel(
+        None, f"reentry_dt_{date_kind}_{attack}", str(days[0].date()), str(days[-1].date()),
+        use_dynamic_pool=True, stock_pools_by_period=pools,
+        dynamic_pool_mode="factor", data_bindings={}, pit_enabled=False,
+    )
+    gate = verify_factor_causality(factor, use_cache=False, causal_gate_window_years="full")
+    if attack:
+        assert gate.causal_passed is False, gate
+        assert gate.failure_reason == "dynamic_pool_reentry_mismatch", gate
+    else:
+        assert gate.causal_passed is True, gate
+        assert gate.failure_reason is None, gate
+
