@@ -5843,6 +5843,7 @@ def test_reentry_rejects_rolling3_across_one_missing_session():
     (5, "masked_roll3_min1", None),
     (1, "masked_roll5_min1", None),
     (5, "masked_roll5_min1", None),
+    (1, "masked_roll20_min1", None),
     (1, "masked_ewm_keep_na", None),
     (5, "masked_ewm_keep_na", None),
 ])
@@ -5914,6 +5915,8 @@ def test_panel_reentry_short_and_multi_gap_matrix_nere3997(gap_len, kind, expect
                 return masked.rolling(3, min_periods=1).mean()
             if kind == "masked_roll5_min1":
                 return masked.rolling(5, min_periods=1).mean()
+            if kind == "masked_roll20_min1":
+                return masked.rolling(20, min_periods=1).mean()
             return masked.ewm(span=5, ignore_na=False).mean()
 
     factor = ShortGapPanel(
@@ -5923,5 +5926,69 @@ def test_panel_reentry_short_and_multi_gap_matrix_nere3997(gap_len, kind, expect
     )
     gate = verify_factor_causality(factor, use_cache=False, causal_gate_window_years="full")
     assert (gate.causal_passed, gate.failure_reason) == (expect_reason is None, expect_reason), gate
+
+
+@pytest.mark.parametrize("fallback", [True, False])
+def test_reentry_allows_fixed_calendar_lags(fallback):
+    """NERE-3997 R1 P0-1 (I4): fixed calendar lags with missing fallback or weight redistribution pass."""
+    days = pd.bdate_range("2024-01-02", periods=22)
+    raw = pd.DataFrame(
+        [(d, s, float(10 + i + 30 * (s == "B"))) for i, d in enumerate(days) for s in "AB"],
+        columns=["date", "code", "close"],
+    )
+    pools = {str(days[i].date()): list(p) for i, p in [(0, "AB"), (5, "B"), (6, "AB")]}
+
+    class Panel(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def _get_raw_data_for_factor(self):
+            return raw.copy()
+
+        def calculate_factor(self, data):
+            x = data.pivot(index="date", columns="code", values="close").sort_index()
+            inside = self._filter_data_by_pools(data)
+            masked = inside.pivot(index="date", columns="code", values="close").reindex_like(x)
+            p, q = masked.shift(1), masked.shift(3)
+            avg = (p.fillna(0) + q.fillna(0)) / (p.notna().astype(int) + q.notna())
+            return x.shift(2) + (p.fillna(q) if fallback else avg)
+
+    factor = Panel(
+        None, "calendar", str(days[0].date()), str(days[-1].date()),
+        use_dynamic_pool=True, stock_pools_by_period=pools,
+        dynamic_pool_mode="factor", data_bindings={}, pit_enabled=False,
+    )
+    assert verify_factor_causality(factor, use_cache=False, causal_gate_window_years="full").causal_passed is True
+
+
+def test_reentry_rejects_mixed_compressed_rolling_ratio():
+    """NERE-3997 R1 P0-2 (I4): full-calendar rolling(20) mixed with nonlinear x/inside.rolling(3) is rejected."""
+    days = pd.bdate_range("2024-01-02", periods=22)
+    raw = pd.DataFrame(
+        [(d, s, float(10 + i + 30 * (s == "B"))) for i, d in enumerate(days) for s in "AB"],
+        columns=["date", "code", "close"],
+    )
+    pools = {str(days[i].date()): list(p) for i, p in [(0, "AB"), (5, "B"), (6, "AB")]}
+
+    class Panel(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def _get_raw_data_for_factor(self):
+            return raw.copy()
+
+        def calculate_factor(self, data):
+            x = data.pivot(index="date", columns="code", values="close").sort_index()
+            inside = self._filter_data_by_pools(data)
+            inside["ma"] = inside.groupby("code").close.transform(lambda s: s.rolling(3).mean())
+            ma = inside.pivot(index="date", columns="code", values="ma")
+            return x.rolling(20, min_periods=1).mean() + x.div(ma)
+
+    factor = Panel(
+        None, "mixed", str(days[0].date()), str(days[-1].date()),
+        use_dynamic_pool=True, stock_pools_by_period=pools,
+        dynamic_pool_mode="factor", data_bindings={}, pit_enabled=False,
+    )
+    gate = verify_factor_causality(factor, use_cache=False, causal_gate_window_years="full")
+    assert (gate.causal_passed, gate.failure_reason) == (False, "dynamic_pool_reentry_mismatch")
+
 
 
