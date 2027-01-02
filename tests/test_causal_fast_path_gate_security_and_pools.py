@@ -5778,9 +5778,10 @@ def test_panel_reentry_date_column_dtypes_g2_8(date_kind, attack):
         assert gate.failure_reason is None, gate
 
 
-def test_reentry_rejects_rolling3_across_one_missing_session():
-    """NERE-3997 N1 (I4): verbatim Reviewer regression for 1-session gap compressed rolling(3)."""
-    days = pd.bdate_range("2024-01-02", periods=22)
+@pytest.mark.parametrize("periods", [22, 7])
+def test_reentry_rejects_rolling3_across_one_missing_session(periods):
+    """NERE-3997 N1 & R2 P0 (I4): 1-session gap compressed rolling(3) rejected on full and end-of-panel windows."""
+    days = pd.bdate_range("2024-01-02", periods=periods)
     raw = pd.DataFrame(
         [(d, s, float(10 + i + 30 * (s == "B"))) for i, d in enumerate(days) for s in "AB"],
         columns=["date", "code", "close"],
@@ -5928,10 +5929,11 @@ def test_panel_reentry_short_and_multi_gap_matrix_nere3997(gap_len, kind, expect
     assert (gate.causal_passed, gate.failure_reason) == (expect_reason is None, expect_reason), gate
 
 
+@pytest.mark.parametrize("periods", [22, 7])
 @pytest.mark.parametrize("fallback", [True, False])
-def test_reentry_allows_fixed_calendar_lags(fallback):
-    """NERE-3997 R1 P0-1 (I4): fixed calendar lags with missing fallback or weight redistribution pass."""
-    days = pd.bdate_range("2024-01-02", periods=22)
+def test_reentry_allows_fixed_calendar_lags(periods, fallback):
+    """NERE-3997 R1 P0-1 & R2 P0 (I4): fixed calendar lags pass on full and end-of-panel windows."""
+    days = pd.bdate_range("2024-01-02", periods=periods)
     raw = pd.DataFrame(
         [(d, s, float(10 + i + 30 * (s == "B"))) for i, d in enumerate(days) for s in "AB"],
         columns=["date", "code", "close"],

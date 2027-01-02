@@ -6393,6 +6393,7 @@ def _check_panel_reentry(
     # fixed lags/fallbacks lose dependence on exit_day, while compressed rolling(w) carries
     # exit_day across the extended gap and gets evicted or plateaus on gap fill.
     pending = list(np.flatnonzero(sensitive_filled & ~violated_mask))
+    end_pending: list[int] = []
     while pending:
         wave: list[tuple[int, tuple[pd.Timestamp, list[pd.Timestamp], pd.Timestamp, pd.Timestamp, str, bool], list[pd.Timestamp]]] = []
         seen_stocks: set[str] = set()
@@ -6410,6 +6411,7 @@ def _check_panel_reentry(
                 None,
             )
             if j_ext is None:
+                end_pending.append(int(pos))
                 continue
             seen_stocks.add(stock)
             ext_item = (exit_day, day_keys[exit_k + 1 : j_ext], full_days[j_ext], day_keys[j_ext], stock, (gap_days[0], stock) not in available)
@@ -6454,6 +6456,42 @@ def _check_panel_reentry(
             for u in act_w[wave_viol]:
                 violated_mask[wave[int(u)][0]] = True
             break
+
+    if not violated_mask.any() and end_pending:
+        # Reentry sits on the last available in-pool session (no forward extension possible):
+        # masking exit_day out-of-pool pulls strictly older (< oldest sensitive) pre-exit bars
+        # into compressed rolling(w >= 3), whereas fixed calendar lags/windows never shift earlier.
+        for pos in end_pending:
+            idx = int(active_idx[pos])
+            exit_day, gap_days, _, _, stock = events[idx]
+            exit_k = event_bounds[idx][0]
+            pre_days = [day_keys[m] for m in range(exit_k) if (day_keys[m], stock) in available]
+            if len(pre_days) < 2:
+                continue
+            pre_val = extract(evaluate(_perturb_panel_keys(frame, code, {(d, stock) for d in pre_days}, feat_cols)))[idx : idx + 1]
+            if not changed(orig_base[idx : idx + 1], pre_val)[0]:
+                continue
+            lo, hi = 0, len(pre_days) - 1
+            while lo < hi:
+                mid = (lo + hi) // 2
+                step_val = extract(evaluate(_perturb_panel_keys(frame, code, {(d, stock) for d in pre_days[: mid + 1]}, feat_cols)))[idx : idx + 1]
+                if changed(orig_base[idx : idx + 1], step_val)[0]:
+                    hi = mid
+                else:
+                    lo = mid + 1
+            if lo == 0:
+                continue
+            older_keys = {(d, stock) for d in pre_days[:lo]}
+            gap_raw_missing = (gap_days[0], stock) not in available
+            omit_e = {(exit_day, stock)} if gap_raw_missing and (gap_days[0], stock) not in row_lookup else set()
+            nan_e = {(exit_day, stock)} if gap_raw_missing and (gap_days[0], stock) in row_lookup else set()
+            m1_frame = apply_gap_mask(frame, omit_e, nan_e)
+            with _with_filled_gap_pools(factor, [], exclude_spans=[(naive_day(exit_day), naive_day(exit_day), stock)]):
+                m1_base = extract(evaluate(m1_frame))[idx : idx + 1]
+                m1_older = extract(evaluate(_perturb_panel_keys(m1_frame, code, older_keys, feat_cols)))[idx : idx + 1]
+            if changed(m1_base, m1_older)[0]:
+                violated_mask[pos] = True
+                break
 
     violated_idx = active_idx[violated_mask]
     if len(violated_idx) == 0:
