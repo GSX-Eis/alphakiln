@@ -6088,13 +6088,15 @@ def _panel_output_sessions(panel: pd.DataFrame, sessions: pd.Series) -> pd.DataF
 def _with_filled_gap_pools(
     factor: Any,
     gap_spans: list[tuple[pd.Timestamp, pd.Timestamp, str]],
+    *,
+    exclude_spans: list[tuple[pd.Timestamp, pd.Timestamp, str]] = (),
 ):
-    """Temporarily include reentering stocks in dynamic pools during their out-of-pool gaps."""
+    """Temporarily include or exclude reentering stocks in dynamic pools over gap spans."""
     orig_pools = getattr(factor, "stock_pools_by_period", None)
-    if not _is_dynamic_pool_active(factor) or not orig_pools or not gap_spans:
+    if not _is_dynamic_pool_active(factor) or not orig_pools or (not gap_spans and not exclude_spans):
         yield False
         return
-    if all(isinstance(k, str) and len(k) == 7 for k in orig_pools):
+    if not exclude_spans and all(isinstance(k, str) and len(k) == 7 for k in orig_pools):
         cf_pools: dict[str, list[str]] = {k: list(v) for k, v in orig_pools.items()}
         for start_day, end_day, stock in gap_spans:
             for period in pd.period_range(start_day, end_day, freq="M"):
@@ -6104,16 +6106,14 @@ def _with_filled_gap_pools(
                     members.append(stock)
     else:
         intervals = FactorBase._parse_stock_pool_intervals(orig_pools)
-        norm_spans = [
-            (s.normalize(), e.normalize() + pd.Timedelta(days=1), stock)
-            for s, e, stock in gap_spans
-        ]
+        add_spans = [(s.normalize(), e.normalize() + pd.Timedelta(days=1), st) for s, e, st in gap_spans]
+        rem_spans = [(s.normalize(), e.normalize() + pd.Timedelta(days=1), st) for s, e, st in exclude_spans]
         bounds: set[pd.Timestamp] = set()
         for s_ts, e_ts, _ in intervals:
             bounds.add(s_ts.normalize())
             if e_ts is not None:
                 bounds.add(e_ts.normalize())
-        for s_ts, e_next, _ in norm_spans:
+        for s_ts, e_next, _ in (*add_spans, *rem_spans):
             bounds.add(s_ts)
             bounds.add(e_next)
         cf_pools = {}
@@ -6123,8 +6123,10 @@ def _with_filled_gap_pools(
                 if day >= s_ts and (e_ts is None or day < e_ts):
                     base = list(members)
                     break
-            extra = [stock for s_ts, e_next, stock in norm_spans if s_ts <= day < e_next and stock not in base]
-            cf_pools[day.strftime("%Y-%m-%d")] = [*base, *sorted(set(extra))]
+            removed = {st for s_ts, e_next, st in rem_spans if s_ts <= day < e_next}
+            kept = [st for st in base if st not in removed]
+            extra = [st for s_ts, e_next, st in add_spans if s_ts <= day < e_next and st not in kept and st not in removed]
+            cf_pools[day.strftime("%Y-%m-%d")] = [*kept, *sorted(set(extra))]
     factor.stock_pools_by_period = cf_pools
     try:
         yield True
@@ -6182,6 +6184,7 @@ def _check_panel_reentry(
     available = set(raw_keys[observed.to_numpy()].tolist())
     last: dict[str, int] = {}
     events: list[tuple[pd.Timestamp, list[pd.Timestamp], pd.Timestamp, pd.Timestamp, str]] = []
+    event_bounds: list[tuple[int, int]] = []
     for i, pool in enumerate(members):
         prev = members[i - 1] if i else frozenset()
         if pool is prev:
@@ -6201,6 +6204,7 @@ def _check_panel_reentry(
             if j == len(full_days) or stock not in members[j]:
                 continue
             events.append((day_keys[k], day_keys[k + 1 : j], full_days[j], day_keys[j], stock))
+            event_bounds.append((k, j))
     if not events:
         return
     feat_cols = [
@@ -6248,21 +6252,54 @@ def _check_panel_reentry(
     row_lookup = {key: pos for pos, key in enumerate(raw_keys.tolist())}
     is_dt_date = pd.api.types.is_datetime64_any_dtype(frame["date"])
 
-    def eval_gap_fill(sub_idx: np.ndarray, *, trim_last: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    def naive_day(ts: pd.Timestamp) -> pd.Timestamp:
+        return ts.tz_localize(None) if ts.tzinfo is not None else ts
+
+    def apply_gap_mask(
+        df: pd.DataFrame, omit_keys: set[tuple[pd.Timestamp, Any]], nan_keys: set[tuple[pd.Timestamp, Any]],
+    ) -> pd.DataFrame:
+        if not omit_keys and not nan_keys:
+            return df
+        df_keys = pd.MultiIndex.from_arrays([pd.to_datetime(df["date"]), df[code]])
+        out = df.loc[~df_keys.isin(omit_keys)].reset_index(drop=True) if omit_keys else df
+        if nan_keys:
+            out_keys = pd.MultiIndex.from_arrays([pd.to_datetime(out["date"]), out[code]])
+            mask = out_keys.isin(nan_keys)
+            if mask.any():
+                out = out.copy()
+                for col in feat_cols:
+                    out.loc[mask, col] = np.nan
+                if "observed" in out.columns:
+                    out.loc[mask, "observed"] = False
+        if df.attrs and out is not df:
+            out.attrs = dict(df.attrs)
+        return out
+
+    def eval_items_gap_fill(
+        items: list[tuple[pd.Timestamp, list[pd.Timestamp], pd.Timestamp, pd.Timestamp, str, bool]],
+        *, trim_last: bool = False, exclude_last: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray]:
         filled_frame: pd.DataFrame | None = None
         new_rows: list[dict[str, Any]] = []
         seen_gaps: set[tuple[pd.Timestamp, str]] = set()
         gap_spans: list[tuple[pd.Timestamp, pd.Timestamp, str]] = []
+        excl_spans: list[tuple[pd.Timestamp, pd.Timestamp, str]] = []
+        omit_keys: set[tuple[pd.Timestamp, Any]] = set()
+        nan_keys: set[tuple[pd.Timestamp, Any]] = set()
         sub_exit_keys: set[tuple[pd.Timestamp, Any]] = set()
-        for idx in sub_idx:
-            exit_day, gap_days, _, entry_day, stock = events[idx]
+        item_targets: list[tuple[pd.Timestamp, str]] = []
+        for exit_day, gap_days, target_day, entry_day, stock, gap_raw_missing in items:
             sub_exit_keys.add((exit_day, stock))
+            item_targets.append((target_day, stock))
             use_gaps = gap_days[:-1] if trim_last else gap_days
+            if trim_last and exclude_last and gap_days:
+                last_g = gap_days[-1]
+                excl_spans.append((naive_day(last_g), naive_day(last_g), stock))
+                if gap_raw_missing:
+                    (nan_keys if (gap_days[0], stock) in row_lookup else omit_keys).add((last_g, stock))
             if not use_gaps:
                 continue
-            s0 = use_gaps[0].tz_localize(None) if use_gaps[0].tzinfo is not None else use_gaps[0]
-            s1 = use_gaps[-1].tz_localize(None) if use_gaps[-1].tzinfo is not None else use_gaps[-1]
-            gap_spans.append((s0, s1, stock))
+            gap_spans.append((naive_day(use_gaps[0]), naive_day(use_gaps[-1]), stock))
             template_pos = row_lookup.get((entry_day, stock))
             if template_pos is None:
                 continue
@@ -6303,13 +6340,40 @@ def _check_panel_reentry(
             base_filled = base_filled.sort_values(["date", code], kind="mergesort").reset_index(drop=True)
             if frame.attrs:
                 base_filled.attrs = dict(frame.attrs)
+        base_filled = apply_gap_mask(base_filled, omit_keys, nan_keys)
         pert_filled = _perturb_panel_keys(base_filled, code, sub_exit_keys, feat_cols)
-        with _with_filled_gap_pools(factor, gap_spans):
+        with _with_filled_gap_pools(factor, gap_spans, exclude_spans=excl_spans):
             fb = evaluate(base_filled)
             fp = evaluate(pert_filled)
-        return extract(fb)[sub_idx], extract(fp)[sub_idx]
+        grid_t = pd.Series(True, index=pd.MultiIndex.from_tuples(item_targets)).unstack(fill_value=False)
+        r = grid_t.index.get_indexer([d for d, _ in item_targets])
+        c = grid_t.columns.get_indexer([s for _, s in item_targets])
+        return (
+            _panel_to_float_array(fb.reindex_like(grid_t))[r, c],
+            _panel_to_float_array(fp.reindex_like(grid_t))[r, c],
+        )
 
-    filled_base, filled_pert = eval_gap_fill(active_idx)
+    def plateau_violated(
+        b0: np.ndarray, bp: np.ndarray, b1: np.ndarray,
+        d0: np.ndarray, dp: np.ndarray, d1: np.ndarray,
+    ) -> np.ndarray:
+        plateau = changed(d0, dp) & ~changed(dp, d1)
+        nonzero = (
+            np.isfinite(b0) & np.isfinite(bp) & np.isfinite(b1)
+            & (np.abs(b0) > atol) & (np.abs(bp) > atol) & (np.abs(b1) > atol)
+        )
+        scale_invariant = np.zeros(len(b0), dtype=bool)
+        rel_plateau = np.zeros(len(b0), dtype=bool)
+        if nonzero.any():
+            r0, rp, r1 = d0[nonzero] / b0[nonzero], dp[nonzero] / bp[nonzero], d1[nonzero] / b1[nonzero]
+            scale_invariant[nonzero] = ~changed(r0, rp) & ~changed(r0, r1)
+            rel_plateau[nonzero] = changed(r0, rp) & ~changed(rp, r1)
+        return (plateau & ~scale_invariant) | rel_plateau
+
+    def to_items(sub_idx: np.ndarray) -> list[tuple[pd.Timestamp, list[pd.Timestamp], pd.Timestamp, pd.Timestamp, str, bool]]:
+        return [(*events[int(i)], (events[int(i)][1][0], events[int(i)][4]) not in available) for i in sub_idx]
+
+    filled_base, filled_pert = eval_items_gap_fill(to_items(active_idx))
     sensitive_filled = changed(filled_base, filled_pert)
     violated_mask = ~sensitive_filled
     delta_orig = orig_exit[active_idx] - orig_base[active_idx]
@@ -6318,24 +6382,116 @@ def _check_panel_reentry(
     ambiguous_pos = np.flatnonzero(sensitive_filled & changed(delta_orig, delta_filled) & has_multi_gap)
     if len(ambiguous_pos) > 0:
         amb_idx = active_idx[ambiguous_pos]
-        partial_base, partial_pert = eval_gap_fill(amb_idx, trim_last=True)
-        delta_partial = partial_pert - partial_base
-        d0, d1 = delta_orig[ambiguous_pos], delta_filled[ambiguous_pos]
-        plateau = changed(d0, delta_partial) & ~changed(delta_partial, d1)
-        b0, bp, b1 = orig_base[amb_idx], partial_base, filled_base[ambiguous_pos]
-        nonzero = (
-            np.isfinite(b0) & np.isfinite(bp) & np.isfinite(b1)
-            & (np.abs(b0) > atol) & (np.abs(bp) > atol) & (np.abs(b1) > atol)
+        partial_base, partial_pert = eval_items_gap_fill(to_items(amb_idx), trim_last=True)
+        violated_mask[ambiguous_pos] |= plateau_violated(
+            orig_base[amb_idx], partial_base, filled_base[ambiguous_pos],
+            delta_orig[ambiguous_pos], partial_pert - partial_base, delta_filled[ambiguous_pos],
         )
-        scale_invariant = np.zeros(len(amb_idx), dtype=bool)
-        rel_plateau = np.zeros(len(amb_idx), dtype=bool)
-        if nonzero.any():
-            r0 = d0[nonzero] / b0[nonzero]
-            rp = delta_partial[nonzero] / bp[nonzero]
-            r1 = d1[nonzero] / b1[nonzero]
-            scale_invariant[nonzero] = ~changed(r0, rp) & ~changed(r0, r1)
-            rel_plateau[nonzero] = changed(r0, rp) & ~changed(rp, r1)
-        violated_mask[ambiguous_pos] |= (plateau & ~scale_invariant) | rel_plateau
+
+    # For short gaps where exit_day remains inside a compressed rolling(w >= 3) window,
+    # extend the gap forward to the latest post-reentry in-pool session: calendar-aligned
+    # fixed lags/fallbacks lose dependence on exit_day, while compressed rolling(w) carries
+    # exit_day across the extended gap and gets evicted or plateaus on gap fill.
+    pending = list(np.flatnonzero(sensitive_filled & ~violated_mask))
+    end_pending: list[int] = []
+    while pending:
+        wave: list[tuple[int, tuple[pd.Timestamp, list[pd.Timestamp], pd.Timestamp, pd.Timestamp, str, bool], list[pd.Timestamp]]] = []
+        seen_stocks: set[str] = set()
+        next_pending: list[int] = []
+        for pos in pending:
+            idx = int(active_idx[pos])
+            exit_day, gap_days, _, _, stock = events[idx]
+            if stock in seen_stocks:
+                next_pending.append(pos)
+                continue
+            exit_k, entry_j = event_bounds[idx]
+            j_ext = next(
+                (m for m in range(len(full_days) - 1, entry_j, -1)
+                 if stock in members[m] and (day_keys[m], stock) in available),
+                None,
+            )
+            if j_ext is None:
+                end_pending.append(int(pos))
+                continue
+            seen_stocks.add(stock)
+            ext_item = (exit_day, day_keys[exit_k + 1 : j_ext], full_days[j_ext], day_keys[j_ext], stock, (gap_days[0], stock) not in available)
+            wave.append((int(pos), ext_item, day_keys[entry_j : j_ext]))
+        pending = next_pending
+        if not wave:
+            break
+        ext_excl_spans = [(naive_day(ex[0]), naive_day(ex[-1]), item[4]) for _, item, ex in wave]
+        omit_k: set[tuple[pd.Timestamp, Any]] = set()
+        nan_k: set[tuple[pd.Timestamp, Any]] = set()
+        for _, item, ex in wave:
+            if item[5]:
+                target_set = nan_k if (item[1][0], item[4]) in row_lookup else omit_k
+                target_set.update((d, item[4]) for d in ex)
+        ext_frame = apply_gap_mask(frame, omit_k, nan_k)
+        ext_exit_keys = {(item[0], item[4]) for _, item, _ in wave}
+        ext_targets = [(item[2], item[4]) for _, item, _ in wave]
+        ext_grid = pd.Series(True, index=pd.MultiIndex.from_tuples(ext_targets)).unstack(fill_value=False)
+        er, ec = ext_grid.index.get_indexer([d for d, _ in ext_targets]), ext_grid.columns.get_indexer([s for _, s in ext_targets])
+        with _with_filled_gap_pools(factor, [], exclude_spans=ext_excl_spans):
+            ext_base = _panel_to_float_array(evaluate(ext_frame).reindex_like(ext_grid))[er, ec]
+            ext_exit = _panel_to_float_array(
+                evaluate(_perturb_panel_keys(ext_frame, code, ext_exit_keys, feat_cols)).reindex_like(ext_grid)
+            )[er, ec]
+        sens_ext = changed(ext_base, ext_exit)
+        if not sens_ext.any():
+            continue
+        act_w = np.flatnonzero(sens_ext)
+        act_items = [wave[int(u)][1] for u in act_w]
+        ext_fb, ext_fp = eval_items_gap_fill(act_items)
+        sens_ext_f = changed(ext_fb, ext_fp)
+        wave_viol = ~sens_ext_f
+        d_ext0, d_ext1 = ext_exit[act_w] - ext_base[act_w], ext_fp - ext_fb
+        ext_amb = np.flatnonzero(sens_ext_f & changed(d_ext0, d_ext1))
+        if len(ext_amb) > 0:
+            ext_pb, ext_pp = eval_items_gap_fill([act_items[int(a)] for a in ext_amb], trim_last=True, exclude_last=True)
+            wave_viol[ext_amb] |= plateau_violated(
+                ext_base[act_w[ext_amb]], ext_pb, ext_fb[ext_amb],
+                d_ext0[ext_amb], ext_pp - ext_pb, d_ext1[ext_amb],
+            )
+        if wave_viol.any():
+            for u in act_w[wave_viol]:
+                violated_mask[wave[int(u)][0]] = True
+            break
+
+    if not violated_mask.any() and end_pending:
+        # Reentry sits on the last available in-pool session (no forward extension possible):
+        # masking exit_day out-of-pool pulls strictly older (< oldest sensitive) pre-exit bars
+        # into compressed rolling(w >= 3), whereas fixed calendar lags/windows never shift earlier.
+        for pos in end_pending:
+            idx = int(active_idx[pos])
+            exit_day, gap_days, _, _, stock = events[idx]
+            exit_k = event_bounds[idx][0]
+            pre_days = [day_keys[m] for m in range(exit_k) if (day_keys[m], stock) in available]
+            if len(pre_days) < 2:
+                continue
+            pre_val = extract(evaluate(_perturb_panel_keys(frame, code, {(d, stock) for d in pre_days}, feat_cols)))[idx : idx + 1]
+            if not changed(orig_base[idx : idx + 1], pre_val)[0]:
+                continue
+            lo, hi = 0, len(pre_days) - 1
+            while lo < hi:
+                mid = (lo + hi) // 2
+                step_val = extract(evaluate(_perturb_panel_keys(frame, code, {(d, stock) for d in pre_days[: mid + 1]}, feat_cols)))[idx : idx + 1]
+                if changed(orig_base[idx : idx + 1], step_val)[0]:
+                    hi = mid
+                else:
+                    lo = mid + 1
+            if lo == 0:
+                continue
+            older_keys = {(d, stock) for d in pre_days[:lo]}
+            gap_raw_missing = (gap_days[0], stock) not in available
+            omit_e = {(exit_day, stock)} if gap_raw_missing and (gap_days[0], stock) not in row_lookup else set()
+            nan_e = {(exit_day, stock)} if gap_raw_missing and (gap_days[0], stock) in row_lookup else set()
+            m1_frame = apply_gap_mask(frame, omit_e, nan_e)
+            with _with_filled_gap_pools(factor, [], exclude_spans=[(naive_day(exit_day), naive_day(exit_day), stock)]):
+                m1_base = extract(evaluate(m1_frame))[idx : idx + 1]
+                m1_older = extract(evaluate(_perturb_panel_keys(m1_frame, code, older_keys, feat_cols)))[idx : idx + 1]
+            if changed(m1_base, m1_older)[0]:
+                violated_mask[pos] = True
+                break
 
     violated_idx = active_idx[violated_mask]
     if len(violated_idx) == 0:
