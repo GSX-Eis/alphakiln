@@ -5777,3 +5777,151 @@ def test_panel_reentry_date_column_dtypes_g2_8(date_kind, attack):
         assert gate.causal_passed is True, gate
         assert gate.failure_reason is None, gate
 
+
+def test_reentry_rejects_rolling3_across_one_missing_session():
+    """NERE-3997 N1 (I4): verbatim Reviewer regression for 1-session gap compressed rolling(3)."""
+    days = pd.bdate_range("2024-01-02", periods=22)
+    raw = pd.DataFrame(
+        [(d, s, float(10 + i + 30 * (s == "B"))) for i, d in enumerate(days) for s in "AB"],
+        columns=["date", "code", "close"],
+    )
+    pools = {str(days[i].date()): list(p) for i, p in [(0, "AB"), (5, "B"), (6, "AB")]}
+
+    class Rolling(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def _get_raw_data_for_factor(self):
+            return raw.copy()
+
+        def calculate_factor(self, data):
+            inside = self._filter_data_by_pools(data)
+            inside["v"] = inside.groupby("code").close.transform(lambda x: x.rolling(3).mean())
+            return inside.pivot(index="date", columns="code", values="v")
+
+    factor = Rolling(
+        None, "rolling_reentry", str(days[0].date()), str(days[-1].date()),
+        use_dynamic_pool=True, stock_pools_by_period=pools,
+        dynamic_pool_mode="factor", data_bindings={}, pit_enabled=False,
+    )
+    gate = verify_factor_causality(factor, use_cache=False, causal_gate_window_years="full")
+    assert (gate.causal_passed, gate.failure_reason) == (False, "dynamic_pool_reentry_mismatch")
+
+
+@pytest.mark.parametrize("gap_len,kind,expect_reason", [
+    # N2: generalized compressed rolling windows across 1-day gap
+    (1, "compressed_roll4", "dynamic_pool_reentry_mismatch"),
+    (1, "compressed_roll5", "dynamic_pool_reentry_mismatch"),
+    (1, "compressed_ratio_roll4", "dynamic_pool_reentry_mismatch"),
+    # N3: variant filtering (.dropna / manual get_stock_pool_for_date) + rolling(3)
+    (1, "dropna_roll3", "dynamic_pool_reentry_mismatch"),
+    (1, "manual_roll3", "dynamic_pool_reentry_mismatch"),
+    # N4: mixed compliant calendar rolling + compressed rolling(3)
+    (1, "mixed_roll2_compressed_roll3", "dynamic_pool_reentry_mismatch"),
+    (1, "mixed_roll20_compressed_roll3", "dynamic_pool_reentry_mismatch"),
+    # N5: multi-day gap where compressed window still spans exit_day (g=2, w=4) and 5-day gap rolling(3)
+    (2, "compressed_roll4", "dynamic_pool_reentry_mismatch"),
+    (5, "compressed_roll3", "dynamic_pool_reentry_mismatch"),
+    # P1: full-calendar lag & average lag (1-day & 5-day gaps)
+    (1, "cal_shift_gap1", None),
+    (5, "cal_shift_gap1", None),
+    (1, "cal_avg_shift_gap1", None),
+    (5, "cal_avg_shift_gap1", None),
+    # P2: full-calendar rolling & smoothing (1-day & 5-day gaps)
+    (1, "cal_roll3", None),
+    (5, "cal_roll3", None),
+    (1, "cal_close_ma20", None),
+    (5, "cal_close_ma20", None),
+    (1, "cal_ema60", None),
+    (5, "cal_ema60", None),
+    # P3: in-pool breadth & scale-invariant ratio controls (1-day & 5-day gaps)
+    (1, "breadth", None),
+    (5, "breadth", None),
+    (1, "shift_over_breadth", None),
+    (5, "shift_over_breadth", None),
+    # P4: compliant calendar-aligned masked in-pool ops (1-day & 5-day gaps)
+    (1, "masked_roll3_min1", None),
+    (5, "masked_roll3_min1", None),
+    (1, "masked_roll5_min1", None),
+    (5, "masked_roll5_min1", None),
+    (1, "masked_ewm_keep_na", None),
+    (5, "masked_ewm_keep_na", None),
+])
+def test_panel_reentry_short_and_multi_gap_matrix_nere3997(gap_len, kind, expect_reason):
+    """NERE-3997 (I4): Spec-First N2-N5 rejection and P1-P4 zero-false-positive controls across 1-day and 5-day gaps."""
+    days = pd.bdate_range("2024-01-02", periods=22)
+    raw = pd.DataFrame(
+        [(d, s, float(10 + i + 30 * (s == "B"))) for i, d in enumerate(days) for s in "AB"],
+        columns=["date", "code", "close"],
+    )
+    reentry_i = 5 + gap_len
+    pools = {str(days[i].date()): list(p) for i, p in [(0, "AB"), (5, "B"), (reentry_i, "AB")]}
+
+    class ShortGapPanel(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def _get_raw_data_for_factor(self):
+            return raw.copy()
+
+        def calculate_factor(self, data):
+            x = data.pivot(index="date", columns="code", values="close").sort_index()
+            if kind in ("compressed_roll3", "compressed_roll4", "compressed_roll5"):
+                w = int(kind.split("roll")[1])
+                inside = self._filter_data_by_pools(data)
+                inside["v"] = inside.groupby("code")["close"].transform(lambda s: s.rolling(w).mean())
+                return inside.pivot(index="date", columns="code", values="v")
+            if kind == "compressed_ratio_roll4":
+                inside = self._filter_data_by_pools(data)
+                ma = inside.groupby("code")["close"].transform(lambda s: s.rolling(4).mean())
+                inside["v"] = inside["close"] / ma
+                return inside.pivot(index="date", columns="code", values="v")
+            if kind == "dropna_roll3":
+                inside = self._filter_data_by_pools(data).dropna(subset=["close"])
+                inside["v"] = inside.groupby("code")["close"].transform(lambda s: s.rolling(3).mean())
+                return inside.pivot(index="date", columns="code", values="v")
+            if kind == "manual_roll3":
+                pool = {d: self.get_stock_pool_for_date(str(d.date())) for d in x.index}
+                inside = data.loc[[s in pool[d] for d, s in zip(data.date, data.code)]].copy()
+                inside["v"] = inside.groupby("code")["close"].transform(lambda s: s.rolling(3).mean())
+                return inside.pivot(index="date", columns="code", values="v")
+            if kind in ("mixed_roll2_compressed_roll3", "mixed_roll20_compressed_roll3"):
+                inside = self._filter_data_by_pools(data)
+                inside["v"] = inside.groupby("code")["close"].transform(lambda s: s.rolling(3).mean())
+                stale = inside.pivot(index="date", columns="code", values="v")
+                cal_part = (
+                    x.rolling(20, min_periods=1).mean()
+                    if kind == "mixed_roll20_compressed_roll3"
+                    else x.rolling(2).mean()
+                )
+                return cal_part + stale
+            if kind == "cal_shift_gap1":
+                return x.shift(gap_len + 1)
+            if kind == "cal_avg_shift_gap1":
+                return (x + x.shift(gap_len + 1)) / 2.0
+            if kind == "cal_roll3":
+                return x.rolling(3).mean()
+            if kind == "cal_close_ma20":
+                return x / x.rolling(20, min_periods=1).mean()
+            if kind == "cal_ema60":
+                return x.ewm(span=60).mean()
+            if kind in ("breadth", "shift_over_breadth"):
+                breadth = self._filter_data_by_pools(data).groupby("date").size().reindex(x.index)
+                base = x.shift(gap_len + 1) if kind == "shift_over_breadth" else x
+                denom = breadth.shift(2) if kind == "shift_over_breadth" else breadth.rolling(2, min_periods=1).mean()
+                return base.div(denom, axis=0)
+            inside = self._filter_data_by_pools(data).pivot(index="date", columns="code", values="close").reindex_like(x)
+            masked = x.where(inside.notna())
+            if kind == "masked_roll3_min1":
+                return masked.rolling(3, min_periods=1).mean()
+            if kind == "masked_roll5_min1":
+                return masked.rolling(5, min_periods=1).mean()
+            return masked.ewm(span=5, ignore_na=False).mean()
+
+    factor = ShortGapPanel(
+        None, f"nere3997_{gap_len}_{kind}", str(days[0].date()), str(days[-1].date()),
+        use_dynamic_pool=True, stock_pools_by_period=pools,
+        dynamic_pool_mode="factor", data_bindings={}, pit_enabled=False,
+    )
+    gate = verify_factor_causality(factor, use_cache=False, causal_gate_window_years="full")
+    assert (gate.causal_passed, gate.failure_reason) == (expect_reason is None, expect_reason), gate
+
+

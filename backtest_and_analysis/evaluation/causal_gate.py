@@ -6182,6 +6182,7 @@ def _check_panel_reentry(
     available = set(raw_keys[observed.to_numpy()].tolist())
     last: dict[str, int] = {}
     events: list[tuple[pd.Timestamp, list[pd.Timestamp], pd.Timestamp, pd.Timestamp, str]] = []
+    exit_pos: list[int] = []
     for i, pool in enumerate(members):
         prev = members[i - 1] if i else frozenset()
         if pool is prev:
@@ -6201,6 +6202,7 @@ def _check_panel_reentry(
             if j == len(full_days) or stock not in members[j]:
                 continue
             events.append((day_keys[k], day_keys[k + 1 : j], full_days[j], day_keys[j], stock))
+            exit_pos.append(k)
     if not events:
         return
     feat_cols = [
@@ -6248,7 +6250,9 @@ def _check_panel_reentry(
     row_lookup = {key: pos for pos, key in enumerate(raw_keys.tolist())}
     is_dt_date = pd.api.types.is_datetime64_any_dtype(frame["date"])
 
-    def eval_gap_fill(sub_idx: np.ndarray, *, trim_last: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    def eval_gap_fill(
+        sub_idx: np.ndarray, *, trim_last: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, pd.DataFrame, list[tuple[pd.Timestamp, pd.Timestamp, str]]]:
         filled_frame: pd.DataFrame | None = None
         new_rows: list[dict[str, Any]] = []
         seen_gaps: set[tuple[pd.Timestamp, str]] = set()
@@ -6307,18 +6311,19 @@ def _check_panel_reentry(
         with _with_filled_gap_pools(factor, gap_spans):
             fb = evaluate(base_filled)
             fp = evaluate(pert_filled)
-        return extract(fb)[sub_idx], extract(fp)[sub_idx]
+        return extract(fb)[sub_idx], extract(fp)[sub_idx], base_filled, gap_spans
 
-    filled_base, filled_pert = eval_gap_fill(active_idx)
+    filled_base, filled_pert, base_filled_full, gap_spans_full = eval_gap_fill(active_idx)
     sensitive_filled = changed(filled_base, filled_pert)
     violated_mask = ~sensitive_filled
     delta_orig = orig_exit[active_idx] - orig_base[active_idx]
     delta_filled = filled_pert - filled_base
+    exit_changed = changed(delta_orig, delta_filled)
     has_multi_gap = np.array([len(events[i][1]) >= 2 for i in active_idx], dtype=bool)
-    ambiguous_pos = np.flatnonzero(sensitive_filled & changed(delta_orig, delta_filled) & has_multi_gap)
+    ambiguous_pos = np.flatnonzero(sensitive_filled & exit_changed & has_multi_gap)
     if len(ambiguous_pos) > 0:
         amb_idx = active_idx[ambiguous_pos]
-        partial_base, partial_pert = eval_gap_fill(amb_idx, trim_last=True)
+        partial_base, partial_pert, _, _ = eval_gap_fill(amb_idx, trim_last=True)
         delta_partial = partial_pert - partial_base
         d0, d1 = delta_orig[ambiguous_pos], delta_filled[ambiguous_pos]
         plateau = changed(d0, delta_partial) & ~changed(delta_partial, d1)
@@ -6336,6 +6341,87 @@ def _check_panel_reentry(
             scale_invariant[nonzero] = ~changed(r0, rp) & ~changed(r0, r1)
             rel_plateau[nonzero] = changed(r0, rp) & ~changed(rp, r1)
         violated_mask[ambiguous_pos] |= (plateau & ~scale_invariant) | rel_plateau
+
+    # Detect compressed rolling(w) across short gaps (1 <= g < w - 1) where exit_day
+    # stays inside the filled window: gap fill evicts the oldest sensitive pre-exit bar
+    # (or shifts pre-exit & gap-day sensitivity while leaving exit_day unchanged).
+    remaining_pos = np.flatnonzero(sensitive_filled & ~violated_mask)
+    if len(remaining_pos) > 0:
+        def eval_pert(keys: set[tuple[pd.Timestamp, Any]], idx: np.ndarray, *, filled: bool = False) -> np.ndarray:
+            pert = _perturb_panel_keys(base_filled_full if filled else frame, code, keys, feat_cols)
+            if filled:
+                with _with_filled_gap_pools(factor, gap_spans_full):
+                    return extract(evaluate(pert))[idx]
+            return extract(evaluate(pert))[idx]
+
+        by_entry: dict[pd.Timestamp, list[int]] = {}
+        for pos in remaining_pos:
+            by_entry.setdefault(events[int(active_idx[pos])][3], []).append(int(pos))
+        for grp_pos in by_entry.values():
+            pre_by_pos = {
+                p: [day_keys[m] for m in range(exit_pos[int(active_idx[p])]) if (day_keys[m], events[int(active_idx[p])][4]) in available]
+                for p in grp_pos
+            }
+            cand_pos = [p for p in grp_pos if pre_by_pos[p]]
+            if not cand_pos:
+                continue
+            all_pre_keys = {(d, events[int(active_idx[p])][4]) for p in cand_pos for d in pre_by_pos[p]}
+            cand_idx = active_idx[cand_pos]
+            orig_pre = eval_pert(all_pre_keys, cand_idx)
+            sens_pre = changed(orig_base[cand_idx], orig_pre)
+            if not sens_pre.any():
+                continue
+            orig_pre_sel = orig_pre[sens_pre]
+            cand_pos = [p for p, ok in zip(cand_pos, sens_pre) if ok]
+            cand_idx = active_idx[cand_pos]
+            cand_days = sorted({d for p in cand_pos for d in pre_by_pos[p]})
+            lo, hi = np.zeros(len(cand_pos), dtype=int), np.full(len(cand_pos), len(cand_days) - 1, dtype=int)
+            stocks = [events[int(active_idx[p])][4] for p in cand_pos]
+            while bool((lo < hi).any()):
+                unresolved = np.flatnonzero(lo < hi)
+                mids = (lo[unresolved] + hi[unresolved]) // 2
+                step_keys = {
+                    (d, stocks[int(u)]) for u, mid in zip(unresolved, mids)
+                    for d in pre_by_pos[cand_pos[int(u)]] if d <= cand_days[int(mid)]
+                }
+                step_sens = (
+                    changed(orig_base[cand_idx[unresolved]], eval_pert(step_keys, cand_idx[unresolved]))
+                    if step_keys else np.zeros(len(unresolved), dtype=bool)
+                )
+                hi[unresolved] = np.where(step_sens, mids, hi[unresolved])
+                lo[unresolved] = np.where(step_sens, lo[unresolved], mids + 1)
+            pstar_keys = {
+                (cand_days[int(lo[u])], stocks[u]) for u in range(len(cand_pos))
+                if cand_days[int(lo[u])] in pre_by_pos[cand_pos[u]]
+            }
+            if pstar_keys:
+                orig_pstar = eval_pert(pstar_keys, cand_idx)
+                sens_pstar_orig = changed(orig_base[cand_idx], orig_pstar)
+                if sens_pstar_orig.any():
+                    filled_pstar = eval_pert(pstar_keys, cand_idx, filled=True)
+                    d_orig, d_filled = np.abs(orig_pstar - orig_base[cand_idx]), np.abs(filled_pstar - filled_base[cand_pos])
+                    tail_shrink = np.isfinite(d_orig) & np.isfinite(d_filled) & (d_filled > 1e-3 * d_orig)
+                    evicted = sens_pstar_orig & ~changed(filled_base[cand_pos], filled_pstar) & ~tail_shrink
+                    if evicted.any():
+                        violated_mask[np.asarray(cand_pos, dtype=int)[evicted]] = True
+                        break
+            unch_u = np.flatnonzero(~exit_changed[cand_pos])
+            if len(unch_u) > 0:
+                unch_pos = np.asarray(cand_pos, dtype=int)[unch_u]
+                unch_idx = active_idx[unch_pos]
+                filled_pre = eval_pert(all_pre_keys, unch_idx, filled=True)
+                pre_shifted = changed(orig_pre_sel[unch_u] - orig_base[unch_idx], filled_pre - filled_base[unch_pos])
+                if pre_shifted.any():
+                    shift_pos = unch_pos[pre_shifted]
+                    shift_idx = active_idx[shift_pos]
+                    gap_keys = {(g, events[int(active_idx[p])][4]) for p in shift_pos for g in events[int(active_idx[p])][1]}
+                    gap_shifted = changed(
+                        eval_pert(gap_keys, shift_idx) - orig_base[shift_idx],
+                        eval_pert(gap_keys, shift_idx, filled=True) - filled_base[shift_pos],
+                    )
+                    if gap_shifted.any():
+                        violated_mask[shift_pos[gap_shifted]] = True
+                        break
 
     violated_idx = active_idx[violated_mask]
     if len(violated_idx) == 0:
