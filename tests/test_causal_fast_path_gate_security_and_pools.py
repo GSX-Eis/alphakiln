@@ -5558,6 +5558,7 @@ def test_panel_pool_mask_preserves_completeness_flag(flag):
     ("lag6", "factor", None),
     ("breadth", "factor", None),
     ("lag6_over_breadth", "factor", None),
+    ("lag6_over_lagged_breadth", "factor", None),
     ("drop_mixed", "factor", "dynamic_pool_reentry_mismatch"),
     ("manual_mixed", "factor", "dynamic_pool_reentry_mismatch"),
     ("mixed_lag6", "factor", "dynamic_pool_reentry_mismatch"),
@@ -5597,10 +5598,11 @@ def test_panel_reentry_counterfactual_and_controls(kind, mode, expect_reason):
             x = data.pivot(index="date", columns="code", values="close").sort_index()
             if kind == "lag6":
                 return x.shift(6)
-            if kind in ("breadth", "lag6_over_breadth"):
-                breadth = self._filter_data_by_pools(data).groupby("date").size()
-                base = x.shift(6) if kind == "lag6_over_breadth" else x
-                return base.div(breadth.reindex(x.index).rolling(2, min_periods=1).mean(), axis=0)
+            if kind in ("breadth", "lag6_over_breadth", "lag6_over_lagged_breadth"):
+                breadth = self._filter_data_by_pools(data).groupby("date").size().reindex(x.index)
+                base = x.shift(6) if kind.startswith("lag6_") else x
+                denom = breadth.shift(2) if kind == "lag6_over_lagged_breadth" else breadth.rolling(2, min_periods=1).mean()
+                return base.div(denom, axis=0)
             if kind in ("drop_mixed", "mixed_lag6", "mixed_roll20"):
                 m = self._filter_data_by_pools(data).dropna(subset=["close"])
                 y = m.assign(v=m.groupby("code")["close"].shift())

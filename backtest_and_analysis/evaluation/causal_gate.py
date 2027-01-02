@@ -6312,13 +6312,15 @@ def _check_panel_reentry(
             np.isfinite(b0) & np.isfinite(bp) & np.isfinite(b1)
             & (np.abs(b0) > atol) & (np.abs(bp) > atol) & (np.abs(b1) > atol)
         )
+        scale_invariant = np.zeros(len(amb_idx), dtype=bool)
         rel_plateau = np.zeros(len(amb_idx), dtype=bool)
         if nonzero.any():
             r0 = d0[nonzero] / b0[nonzero]
             rp = delta_partial[nonzero] / bp[nonzero]
             r1 = d1[nonzero] / b1[nonzero]
+            scale_invariant[nonzero] = ~changed(r0, rp) & ~changed(r0, r1)
             rel_plateau[nonzero] = changed(r0, rp) & ~changed(rp, r1)
-        violated_mask[ambiguous_pos] |= plateau | rel_plateau
+        violated_mask[ambiguous_pos] |= (plateau & ~scale_invariant) | rel_plateau
 
     violated_idx = active_idx[violated_mask]
     if len(violated_idx) == 0:
