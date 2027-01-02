@@ -3631,3 +3631,38 @@ def test_panel_batch_bfill_both_windows(warmup_day):
                      data_bindings={}, pit_enabled=False) for i in range(2)]
     batch = batch_verify_factor_causality(factors, use_cache=False)
     assert [r.failure_reason for r in batch.results] == ["lookahead_bfill_nan_probe_mismatch"] * 2
+
+
+@pytest.mark.parametrize("with_dummy_adj_factor", [False, True])
+def test_sparse_ex_uses_configured_pit_column(with_dummy_adj_factor):
+    """NERE-3980 CB-5: configured pit_factor_column takes precedence over adj_factor in ex-date scan."""
+    days = pd.bdate_range("2024-01-02", periods=22)
+    raw = pd.DataFrame(
+        [(d, s, float(10 + i + 30 * (s == "B"))) for i, d in enumerate(days) for s in "AB"],
+        columns=["date", "code", "close"],
+    )
+    frame = raw.assign(factor=np.where(raw.date >= days[9], 2.0, 1.0))
+    if with_dummy_adj_factor:
+        frame = frame.assign(adj_factor=1.0)
+
+    class ExProbe(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def _get_raw_data_for_factor(self):
+            return frame.copy()
+
+        def calculate_factor(self, data):
+            x = data.pivot(index="date", columns="code", values="close")
+            x = x / x.rolling(2, min_periods=1).mean()
+            if days[10] in x.index:
+                x.loc[days[9], "A"] += 1.0
+            return x
+
+    factor = ExProbe(
+        None, "ex_pit_col", "2024-01-02", "2024-01-31",
+        stock_pool=["A", "B"], data_bindings={},
+        pit_enabled=True, pit_factor_column="factor",
+    )
+    gate = verify_factor_causality(factor, use_cache=False, causal_gate_window_years="full")
+    assert gate.failure_reason == "lookahead_truncation_mismatch", gate
+    assert "event_cutoff:ex:2024-01-15T00:00:00:completed" in gate.checks_performed

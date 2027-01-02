@@ -5552,3 +5552,133 @@ def test_panel_pool_mask_preserves_completeness_flag(flag):
         panel_mask=np.array([True, False]),
     )
     assert observed == [(np.dtype("bool"), False)]
+
+
+@pytest.mark.parametrize("kind,mode,expect_reason", [
+    ("lag6", "factor", None),
+    ("breadth", "factor", None),
+    ("drop_mixed", "factor", "dynamic_pool_reentry_mismatch"),
+    ("manual_mixed", "factor", "dynamic_pool_reentry_mismatch"),
+    ("close_ma20", "factor", None),
+    ("ema60", "factor", None),
+    ("in_pool_zscore", "factor", None),
+    ("masked_roll5_min1", "factor", None),
+    ("ewm_keep_na", "factor", None),
+    ("lag6", "raw", None),
+    ("lag6", "both", None),
+    ("raw_stale_shift", "raw", "dynamic_pool_reentry_mismatch"),
+    ("raw_stale_shift", "both", "dynamic_pool_reentry_mismatch"),
+])
+def test_panel_reentry_counterfactual_and_controls(kind, mode, expect_reason):
+    """NERE-3980 CB-1/CB-2/CB-3 regression and zero-false-positive controls."""
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
+
+    days = pd.bdate_range("2024-01-02", periods=22)
+    raw = pd.DataFrame(
+        [(d, s, float(10 + i + 30 * (s == "B"))) for i, d in enumerate(days) for s in "AB"],
+        columns=["date", "code", "close"],
+    )
+    pools = {str(days[i].date()): list(s) for i, s in [(0, "AB"), (5, "B"), (10, "AB")]}
+
+    class Panel(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def _get_raw_data_for_factor(self):
+            df = raw.copy()
+            if mode in ("raw", "both"):
+                return self._filter_data_by_pools(df)
+            return df
+
+        def calculate_factor(self, data):
+            x = data.pivot(index="date", columns="code", values="close").sort_index()
+            if kind == "lag6":
+                return x.shift(6)
+            if kind == "breadth":
+                breadth = self._filter_data_by_pools(data).groupby("date").size()
+                return x.div(breadth.reindex(x.index).rolling(2, min_periods=1).mean(), axis=0)
+            if kind == "drop_mixed":
+                m = self._filter_data_by_pools(data).dropna(subset=["close"])
+                y = m.assign(v=m.groupby("code")["close"].shift())
+                return y.pivot(index="date", columns="code", values="v") + x.rolling(2).mean()
+            if kind == "manual_mixed":
+                pool = {d: self.get_stock_pool_for_date(str(d.date())) for d in x.index}
+                in_pool = data.loc[[s in pool[d] for d, s in zip(data.date, data.code)]]
+                in_pool = in_pool.assign(prior=in_pool.groupby("code").close.shift())
+                stale = in_pool.pivot(index="date", columns="code", values="prior")
+                return stale + x.rolling(2, min_periods=1).mean()
+            if kind == "close_ma20":
+                return x / x.rolling(20, min_periods=1).mean()
+            if kind == "ema60":
+                return x.ewm(span=60).mean()
+            if kind == "ewm_keep_na":
+                return x.ewm(span=10, ignore_na=False).mean()
+            if kind == "in_pool_zscore":
+                inside = self._filter_data_by_pools(data).pivot(index="date", columns="code", values="close").reindex_like(x)
+                active = x.where(inside.notna())
+                return active.sub(active.mean(axis=1), axis=0).div(active.std(axis=1).replace(0.0, np.nan), axis=0)
+            if kind == "masked_roll5_min1":
+                inside = self._filter_data_by_pools(data).pivot(index="date", columns="code", values="close").reindex_like(x)
+                return x.where(inside.notna()).rolling(5, min_periods=1).mean()
+            d = data.assign(v=data.groupby("code")["close"].shift())
+            return d.pivot(index="date", columns="code", values="v")
+
+    def make_factor(name):
+        return Panel(
+            None, name, str(days[0].date()), str(days[-1].date()),
+            use_dynamic_pool=True, stock_pools_by_period=pools,
+            dynamic_pool_mode=mode, data_bindings={}, pit_enabled=False,
+        )
+
+    factor = make_factor(kind)
+    if kind == "breadth":
+        assert np.isclose(factor.calculate_factor(raw).loc[days[10], "A"], 20 / 1.5)
+    if kind == "manual_mixed":
+        assert np.isclose(factor.calculate_factor(raw).loc[days[10], "A"], 33.5)
+    gate = verify_factor_causality(factor, use_cache=False, causal_gate_window_years="full")
+    assert gate.failure_reason == expect_reason, gate
+    assert gate.causal_passed is (expect_reason is None), gate
+    if kind == "lag6" and mode == "factor":
+        batch = batch_verify_factor_causality([make_factor("lag6_a"), make_factor("lag6_b")], use_cache=False)
+        assert [r.failure_reason for r in batch.results] == [None, None]
+        assert all(r.causal_passed for r in batch.results)
+
+
+@pytest.mark.parametrize("kind", ["lag", "clean"])
+def test_panel_reentry_uses_declared_sessions_when_whole_panel_is_missing(kind):
+    """NERE-3980 CB-4B: declared session_calendar preserves missing-market gap for reentry and shock."""
+    days = pd.bdate_range("2024-01-02", periods=22)
+    raw = pd.DataFrame(
+        [(d, s, float(10 + i + 30 * (s == "B"))) for i, d in enumerate(days) for s in "AB"],
+        columns=["date", "code", "close"],
+    )
+    pools = {str(days[i].date()): list(s) for i, s in [(0, "AB"), (5, "B"), (10, "AB")]}
+    cal = SessionCalendar("XSHG", "2024-01-02", "2024-01-31")
+    frame = raw.loc[~raw.date.isin(days[5:10])].copy()
+    assert len(cal.sessions(days[5], days[9])) == 5
+
+    class Panel(FactorBase):
+        CAUSAL_VECTORIZED = True
+        OUTPUT_FREQUENCY = "1d"
+
+        def _get_raw_data_for_factor(self):
+            return frame.copy()
+
+        def calculate_factor(self, data):
+            if kind == "lag":
+                inside = self._filter_data_by_pools(data)
+                return inside.pivot(index="date", columns="code", values="close").shift()
+            return data.pivot(index="date", columns="code", values="close")
+
+    factor = Panel(
+        None, f"missing_{kind}", "2024-01-02", "2024-01-31",
+        use_dynamic_pool=True, stock_pools_by_period=pools, dynamic_pool_mode="factor",
+        session_calendar=cal, data_bindings={}, pit_enabled=False,
+    )
+    if kind == "lag":
+        assert factor.calculate_factor(frame).loc[days[10], "A"] == 14.0
+        gate = verify_factor_causality(factor, use_cache=False, causal_gate_window_years="full")
+        assert gate.failure_reason == "dynamic_pool_reentry_mismatch", gate
+    else:
+        gate = verify_factor_causality(factor, use_cache=False, causal_gate_window_years="full")
+        assert gate.causal_passed is True, gate
+        assert "event_cutoff:shock:2024-01-16T00:00:00:completed" not in gate.checks_performed

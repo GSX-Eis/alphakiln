@@ -3226,3 +3226,34 @@ def test_sparse_shock_does_not_count_multiday_gaps(leak):
         assert (r.causal_passed, r.failure_reason) == (False, "lookahead_truncation_mismatch")
     else:
         assert r.causal_passed and r.failure_reason is None
+
+
+@pytest.mark.parametrize("leak", [True, False])
+def test_sparse_shock_ignores_full_cross_section_unobserved_gap(leak):
+    """NERE-3980 CB-4A: full cross-section observed=False gap must not collapse the session axis."""
+    days = pd.bdate_range("2024-01-02", periods=20)
+    raw = pd.DataFrame(dict(date=days, code="A", close=[100.0] * 5 + [np.nan] * 5 + [500.0] * 4 + [600.0] * 6))
+    raw["observed"] = raw.close.notna()
+
+    class Daily(FactorBase):
+        CAUSAL_VECTORIZED = True
+
+        def _get_raw_data_for_factor(self):
+            return raw.copy()
+
+        def calculate_factor(self, data):
+            x = data.pivot(index="date", columns="code", values="close")
+            if leak and days[15] in x.index:
+                x.loc[days[14], "A"] += x.loc[days[15], "A"]
+            return x
+
+    factor = Daily(
+        None, "shock_unobs", "2024-01-02", "2024-01-29",
+        stock_pool=["A"], data_bindings={}, pit_enabled=False,
+    )
+    result = verify_factor_causality(factor, use_cache=False)
+    assert "event_cutoff:shock:2024-01-22T00:00:00:completed" in result.checks_performed
+    if leak:
+        assert (result.causal_passed, result.failure_reason) == (False, "lookahead_truncation_mismatch")
+    else:
+        assert result.causal_passed and result.failure_reason is None
