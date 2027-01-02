@@ -4,7 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager, nullcontext
 import copy
 from dataclasses import asdict, dataclass, field, replace
-from datetime import date
+from datetime import date, datetime
 import math
 from pathlib import Path
 import time
@@ -1654,13 +1654,16 @@ def _sparse_events(
     raw: pd.DataFrame, times: pd.Series, interior: list[pd.Timestamp],
     factor_col: str, pools: list[pd.Timestamp], periods: list[pd.Timestamp],
     active: list[pd.Timestamp], splits: Sequence[pd.Timestamp] = (),
-    *, calendar: Any = None,
+    *, preferred: Sequence[pd.Timestamp] = (), calendar: Any = None,
 ) -> dict[str, pd.Timestamp]:
     """Map daily events to their observable cutoff, including intraday bar closes."""
     eligible = {ts for ts in interior if not active or ts >= active[0]}
+    pref = {ts for ts in preferred if ts in eligible}
     events = {}
     for name, candidates in (("pool", pools), ("period", periods), ("ex", splits)):
-        point = next((ts for ts in candidates if ts in eligible), None)
+        point = next((ts for ts in candidates if ts in pref), None)
+        if point is None:
+            point = next((ts for ts in candidates if ts in eligible), None)
         if point is not None:
             events[name] = point
 
@@ -1697,7 +1700,8 @@ def _sparse_events(
         changed = np.isfinite(prior) & np.isfinite(daily[adj]) & daily[adj].ne(prior)
         ex = closes.loc[closes.index.isin(daily.loc[changed, "day"]) & closes.isin(eligible)]
         if not ex.empty:
-            events["ex"] = ex.iloc[0]
+            ex_pref = ex.loc[ex.isin(pref)] if pref else ex.iloc[0:0]
+            events["ex"] = ex_pref.iloc[0] if not ex_pref.empty else ex.iloc[0]
     if price:
         # A previous observation can precede a suspension or full-market gap by several sessions.
         session = pd.Series(session_axis.get_indexer(daily["day_norm"]), index=daily.index)
@@ -1707,7 +1711,9 @@ def _sparse_events(
         scores = ret.where(np.isfinite(ret)).groupby(daily.day, sort=False).median()
         scores = scores.loc[(scores > 0) & closes.reindex(scores.index).isin(eligible)]
         if not scores.empty:
-            events["shock"] = closes.loc[scores.idxmax()]
+            pref_scores = scores.loc[closes.reindex(scores.index).isin(pref)] if pref else scores.iloc[0:0]
+            target_scores = pref_scores if not pref_scores.empty else scores
+            events["shock"] = closes.loc[target_scores.idxmax()]
     return events
 
 
@@ -3924,6 +3930,7 @@ def _verify_slot_factor(
                     grid = grid.assign(session_id=times.map(clock.set_index(_AVAILABLE).session_id.to_dict()))
                 events = _sparse_events(grid, times, interior, pit_factor_col, pool_boundary_cutoffs,
                                         period_cutoffs, active_interior,
+                                        preferred=output_active,
                                         calendar=_panel_declared_calendar(factor))
                 trunc_cutoffs = _cover_events(state, trunc_cutoffs, events, output_active or active_interior,
                                               pinned=pre_tau_0, gaps=boundary_cutoffs)
@@ -6274,7 +6281,15 @@ def _check_panel_reentry(
                         filled_frame.iat[existing_pos, filled_frame.columns.get_loc("observed")] = True
                 else:
                     row_dict = template.to_dict()
-                    row_dict["date"] = g_day if is_dt_date else str(g_day.date())
+                    sample_date = template["date"]
+                    if is_dt_date or isinstance(sample_date, pd.Timestamp):
+                        row_dict["date"] = g_day
+                    elif isinstance(sample_date, datetime):
+                        row_dict["date"] = g_day.to_pydatetime()
+                    elif isinstance(sample_date, date):
+                        row_dict["date"] = g_day.date()
+                    else:
+                        row_dict["date"] = str(g_day.date())
                     if "observed" in frame.columns:
                         row_dict["observed"] = True
                     new_rows.append(row_dict)
@@ -6630,11 +6645,13 @@ def _run_panel_truncation_checks(
                 preserve_priority=ctx["pool_cutoffs"],
                 pinned_cutoffs=() if multi_session_pending else _pin_comparable_prefix(pre_tau, active_interior),
             )
+            out_key = tuple(_ts_key(ts) for ts in output_active) if output_active else None
             events = _panel_meta(ctx, "events", lambda: _sparse_events(
                 raw, ctx["row_sessions"], ctx["interior"], _gate_pit_factor_column(factor),
                 ctx["pool_cutoffs"], ctx["period_cutoffs"], active_interior,
+                preferred=output_active,
                 calendar=_panel_declared_calendar(factor),
-            ), _ts_key(active_interior[0]) if active_interior else None)
+            ), _ts_key(active_interior[0]) if active_interior else None, out_key)
             ctx["trunc_cutoffs"] = _cover_events(
                 state, ctx["trunc_cutoffs"], events, output_active or active_interior,
                 pinned=None if multi_session_pending else pre_tau,
@@ -6937,13 +6954,18 @@ def _eval_pit_panel_point(
     *,
     pit_win: int | None,
     direct_pit_cache: dict[pd.Timestamp, pd.DataFrame],
+    direct_pool: bool = True,
 ) -> pd.DataFrame:
     mask = sess_series.le(_ts_like_series(d, sess_series)).to_numpy(dtype=bool)
     pos = np.flatnonzero(mask)
     sub = src_df.iloc[pos]
     if pit_win is not None:
         sub = _slice_last_sessions_raw(sub, sess_series.iloc[pos], pit_win)
-    out = _eval_panel_prefix(factor, sub, d, adjust=True)
+    out = (
+        _eval_panel_prefix(factor, sub, d, adjust=True)
+        if direct_pool
+        else _eval_panel_wide_raw(factor, _panel_adjust(factor, sub, d))
+    )
     if src_df is raw:
         direct_pit_cache[d] = out
     return out
@@ -7005,8 +7027,14 @@ def _run_panel_scale_probes(
     if mutated_raw is not None and state["reason"] is None and len(cutoffs) >= 2:
         pit_cutoffs = _run_interior_global_scale_checks(
             pts, keys=None,
-            eval_raw_fn=lambda d: _eval_pit_panel_point(factor, raw, raw, row_sessions, d, pit_win=pit_win, direct_pit_cache=direct_pit_cache),
-            eval_mut_fn=lambda d: _eval_pit_panel_point(factor, raw, mutated_raw, row_sessions, d, pit_win=pit_win, direct_pit_cache=direct_pit_cache),
+            eval_raw_fn=lambda d: _eval_pit_panel_point(
+                factor, raw, raw, row_sessions, d, pit_win=pit_win,
+                direct_pit_cache=direct_pit_cache, direct_pool=ctx["direct_pool"],
+            ),
+            eval_mut_fn=lambda d: _eval_pit_panel_point(
+                factor, raw, mutated_raw, row_sessions, d, pit_win=pit_win,
+                direct_pit_cache=direct_pit_cache, direct_pool=ctx["direct_pool"],
+            ),
             state=state, rtol=rtol, atol=atol,
         )
 
@@ -7042,7 +7070,8 @@ def _run_panel_scale_probes(
                         chunk_d = _eval_chunk_d(unfiltered_raw, d)
                         if d not in unf_direct_cache:
                             unf_direct_cache[d] = _eval_pit_panel_point(
-                                factor, raw, unfiltered_raw, unfiltered_dates, d, pit_win=pit_win, direct_pit_cache=direct_pit_cache,
+                                factor, raw, unfiltered_raw, unfiltered_dates, d, pit_win=pit_win,
+                                direct_pit_cache=direct_pit_cache, direct_pool=False,
                             )
                         _record_compare(
                             state, chunk_d, unf_direct_cache[d], keys=None, cutoff=d,
@@ -7233,14 +7262,21 @@ def _run_panel_i7_probe(
                 win_sub.attrs = pit_replay._clip_coverage_attrs(
                     dict(getattr(win_sub, "attrs", {}) or {}), win_sub, full_anchor,
                 )
-            out = _eval_panel_prefix(factor, win_sub, d)
+            out = (
+                _eval_panel_prefix(factor, win_sub, d)
+                if ctx["direct_pool"]
+                else _eval_panel_wide_raw(factor, win_sub)
+            )
         full_win_cache[d] = out
         return out
 
     def _panel_pit_pair(d: pd.Timestamp) -> tuple[pd.DataFrame, pd.DataFrame] | None:
         out_d = direct_pit_cache.get(d)
         if out_d is None:
-            out_d = _eval_pit_panel_point(factor, raw, raw, row_sessions, d, pit_win=pit_win, direct_pit_cache=direct_pit_cache)
+            out_d = _eval_pit_panel_point(
+                factor, raw, raw, row_sessions, d, pit_win=pit_win,
+                direct_pit_cache=direct_pit_cache, direct_pool=ctx["direct_pool"],
+            )
         ref_panel = _eval_full_anchor_window_point(d) if pit_win is not None else full_panel
         d_out = _ts_like_index(d, out_d.index) if not out_d.empty else d
         d_ref = _ts_like_index(d, ref_panel.index) if not ref_panel.empty else d
@@ -7248,7 +7284,7 @@ def _run_panel_i7_probe(
         ref_d_day = ref_panel.loc[ref_panel.index == d_ref] if not ref_panel.empty else ref_panel
         if out_d_day.empty and min_rows > 0 and len(raw.loc[row_sessions.le(_ts_like_series(d, row_sessions))]) < min_rows:
             return None
-        if _is_dynamic_pool_active(factor):
+        if ctx["direct_pool"]:
             ref_d_day = _panel_prefix_columns(factor, ref_d_day, d)
         return out_d_day, ref_d_day
 

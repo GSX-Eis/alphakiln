@@ -3666,3 +3666,88 @@ def test_sparse_ex_uses_configured_pit_column(with_dummy_adj_factor):
     gate = verify_factor_causality(factor, use_cache=False, causal_gate_window_years="full")
     assert gate.failure_reason == "lookahead_truncation_mismatch", gate
     assert "event_cutoff:ex:2024-01-15T00:00:00:completed" in gate.checks_performed
+
+
+@pytest.mark.parametrize("rebalance,use_batch,pit_window", [
+    (True, False, None),
+    (True, True, None),
+    (True, False, 15),
+    (False, False, None),
+])
+def test_declarative_rebalance_dynamic_pool_pit_i7_g2_6(rebalance, use_batch, pit_window):
+    """NERE-3981 CB-6 (I1/I7): declarative rebalance + dynamic pool + PIT skips direct_pool prefix slicing."""
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
+
+    days = pd.bdate_range("2024-01-02", periods=30)
+    stocks = ["a", "b", "c", "d"]
+    rows = []
+    for i, d in enumerate(days):
+        fv = 2.0 if i >= 12 else 1.0
+        for j, s in enumerate(stocks):
+            # Vary returns across stocks and days so cross-sectional ranks differ across pool sizes.
+            adj_close = 10.0 + (i + 1) * (0.4 + 0.25 * j) + ((i * (j + 2)) % 5) * 0.7
+            rows.append((d, s, adj_close / fv, 100.0 * fv, fv))
+    raw = pd.DataFrame(rows, columns=["date", "code", "close", "volume", "factor"])
+    pools = {
+        str(days[0].date()): ["a", "b"],
+        str(days[10].date()): ["a", "b", "c"],
+        str(days[20].date()): ["a", "b", "c", "d"],
+    }
+
+    class CrossSectionRank(FactorBase):
+        CAUSAL_VECTORIZED = True
+        FACTOR_CONTRACT = {"price_scale_invariant": True}
+        PIT_WINDOW_SESSIONS = pit_window
+
+        def _get_raw_data_for_factor(self):
+            return raw.loc[raw["code"].isin(self.all_stocks)].copy()
+
+        def calculate_factor(self, data):
+            p = data.pivot(index="date", columns="code", values="close").sort_index()
+            ret = p / p.shift(1)
+            if not rebalance:
+                in_pool = self._filter_data_by_pools(data).pivot(index="date", columns="code", values="close").reindex_like(p)
+                ret = ret.where(in_pool.notna())
+            return ret.rank(axis=1, pct=True)
+
+    if rebalance:
+        CrossSectionRank._get_rebalance_pool_spec = lambda self: {
+            "window_bars": 5, "rebalance_only": True,
+        }
+
+    def make(name):
+        return CrossSectionRank(
+            None, name, str(days[0].date()), str(days[-1].date()),
+            use_dynamic_pool=True, stock_pools_by_period=pools,
+            dynamic_pool_mode="factor", data_bindings={}, pit_enabled=True,
+        )
+
+    if use_batch:
+        batch = batch_verify_factor_causality([make("rebal_a"), make("rebal_b")], use_cache=False)
+        for res in batch.results:
+            assert res.ok is True, res
+            assert res.price_scale_invariant is True, res
+        return
+
+    gate = verify_factor_causality(make("rebal_single"), use_cache=False, causal_gate_window_years="full")
+    assert gate.ok is True, gate
+    assert gate.price_scale_invariant is True, gate
+
+    if not rebalance:
+        # Guard that direct_pool=True still constrains PIT/truncation prefix universe to prevent future pool peeking.
+        class PeekFuturePool(CrossSectionRank):
+            def calculate_factor(self, data):
+                p = data.pivot(index="date", columns="code", values="close").sort_index()
+                out = (p / p.shift(1)).rank(axis=1, pct=True)
+                if "d" in p.columns and days[5] in out.index:
+                    out.loc[days[5], "a"] += 1.0
+                return out
+
+        leaky = PeekFuturePool(
+            None, "direct_pool_peek", str(days[0].date()), str(days[-1].date()),
+            use_dynamic_pool=True, stock_pools_by_period=pools,
+            dynamic_pool_mode="factor", data_bindings={}, pit_enabled=True,
+        )
+        bad = verify_factor_causality(leaky, use_cache=False, causal_gate_window_years="full")
+        assert bad.causal_passed is False, bad
+

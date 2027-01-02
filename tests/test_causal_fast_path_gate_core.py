@@ -3257,3 +3257,195 @@ def test_sparse_shock_ignores_full_cross_section_unobserved_gap(leak):
         assert (result.causal_passed, result.failure_reason) == (False, "lookahead_truncation_mismatch")
     else:
         assert result.causal_passed and result.failure_reason is None
+
+
+@pytest.mark.parametrize("scenario", ["clean", "leak_ex", "leak_shock", "fallback_ex", "batch_diff_warmup"])
+def test_warmup_sparse_events_prefer_output_window_panel_g2_7(scenario):
+    """NERE-3981 CB-7 (I1/I7): WARMUP_SESSIONS>0 prefers output-window ex/shock events and isolates batch meta cache."""
+    from backtest_and_analysis.evaluation.causal_gate import batch_verify_factor_causality
+
+    days = pd.bdate_range("2023-06-01", periods=100)
+    warmup_n = 60
+    w_ex, w_shock = days[20], days[30]
+    o_ex, o_shock = days[72], days[82]
+    prices = [100.0]
+    for i in range(1, len(days)):
+        if i == 30:
+            prices.append(prices[-1] * 1.40)  # Warmup shock > output shock.
+        elif i == 82:
+            prices.append(prices[-1] * 1.15)
+        else:
+            prices.append(prices[-1] * 1.002)
+    rows = []
+    for i, d in enumerate(days):
+        if i < 20:
+            fv = 1.0
+        elif scenario == "fallback_ex" or i < 72:
+            fv = 2.0
+        else:
+            fv = 4.0
+        for j, s in enumerate(("A", "B")):
+            rows.append((d, s, prices[i] * (1.0 + 0.1 * j), fv))
+    raw = pd.DataFrame(rows, columns=["date", "code", "close", "factor"])
+
+    class WarmupPanel(FactorBase):
+        CAUSAL_VECTORIZED = True
+        WARMUP_SESSIONS = warmup_n
+
+        def _get_raw_data_for_factor(self):
+            return raw.copy()
+
+        def calculate_factor(self, data):
+            x = data.pivot(index="date", columns="code", values="close").sort_index()
+            out = x / x.rolling(2, min_periods=1).mean()
+            if scenario == "leak_ex" and o_ex in out.index and days[73] in x.index:
+                out.loc[o_ex] = out.loc[o_ex] + x.shift(-1).loc[o_ex]
+            elif scenario == "leak_shock" and o_shock in out.index and days[83] in x.index:
+                out.loc[o_shock] = out.loc[o_shock] + x.shift(-1).loc[o_shock]
+            return out
+
+    if scenario == "batch_diff_warmup":
+        class NoWarmupPanel(WarmupPanel):
+            WARMUP_SESSIONS = 0
+
+        f_no = NoWarmupPanel(
+            None, "no_warmup", str(days[0].date()), str(days[-1].date()),
+            stock_pool=["A", "B"], data_bindings={}, pit_enabled=False,
+        )
+        f_yes = WarmupPanel(
+            None, "with_warmup", str(days[warmup_n].date()), str(days[-1].date()),
+            stock_pool=["A", "B"], data_bindings={}, pit_enabled=False,
+        )
+        batch = batch_verify_factor_causality([f_no, f_yes], use_cache=False)
+        r_no, r_yes = batch.results
+        assert r_no.ok and r_yes.ok
+        assert f"event_cutoff:ex:{w_ex.isoformat()}:completed" in r_no.checks_performed
+        assert f"event_cutoff:shock:{w_shock.isoformat()}:completed" in r_no.checks_performed
+        assert f"event_cutoff:ex:{o_ex.isoformat()}:completed" in r_yes.checks_performed
+        assert f"event_cutoff:shock:{o_shock.isoformat()}:completed" in r_yes.checks_performed
+        return
+
+    factor = WarmupPanel(
+        None, f"warmup_{scenario}", str(days[warmup_n].date()), str(days[-1].date()),
+        stock_pool=["A", "B"], data_bindings={}, pit_enabled=False,
+    )
+    gate = verify_factor_causality(factor, use_cache=False, causal_gate_window_years="full", seed=42)
+    if scenario == "clean":
+        assert gate.ok is True, gate
+        assert f"event_cutoff:ex:{o_ex.isoformat()}:completed" in gate.checks_performed
+        assert f"event_cutoff:shock:{o_shock.isoformat()}:completed" in gate.checks_performed
+    elif scenario == "leak_ex":
+        assert gate.failure_reason == "lookahead_truncation_mismatch", gate
+        assert f"event_cutoff:ex:{o_ex.isoformat()}:completed" in gate.checks_performed
+    elif scenario == "leak_shock":
+        assert gate.failure_reason == "lookahead_truncation_mismatch", gate
+        assert f"event_cutoff:shock:{o_shock.isoformat()}:completed" in gate.checks_performed
+    else:
+        assert gate.ok is True, gate
+        assert f"event_cutoff:ex:{w_ex.isoformat()}:completed" in gate.checks_performed
+        assert f"event_cutoff:shock:{o_shock.isoformat()}:completed" in gate.checks_performed
+
+
+@pytest.mark.parametrize("scenario", ["clean", "leak_ex", "leak_shock", "fallback_ex"])
+def test_warmup_sparse_events_prefer_output_window_slot_g2_7(tmp_path, scenario):
+    """NERE-3981 CB-7 (I1/I7): Slot path with WARMUP_SESSIONS>0 prefers output-window ex/shock and falls back cleanly."""
+    from dataclasses import replace as dc_replace
+    from slots import build_slot_from_config
+    from utils.slots import ExecutionProfile, ProviderConfig, load_slot_config
+
+    days = pd.bdate_range("2024-01-02", periods=36)
+    warmup_n = 16
+    w_ex, w_shock = days[5], days[9]
+    o_ex, o_shock = days[22], days[28]
+    prices = [100.0]
+    for i in range(1, len(days)):
+        if i == 9:
+            prices.append(prices[-1] * 1.40)
+        elif i == 28:
+            prices.append(prices[-1] * 1.15)
+        else:
+            prices.append(prices[-1] * 1.002)
+    rows = []
+    for i, d in enumerate(days):
+        if i < 5:
+            fv = 1.0
+        elif scenario == "fallback_ex" or i < 22:
+            fv = 2.0
+        else:
+            fv = 4.0
+        ts = d.strftime("%Y-%m-%dT07:00:00Z")
+        for j, inst in enumerate(("000001.XSHE", "000002.XSHE")):
+            p = prices[i] * (1.0 + 0.1 * j)
+            rows.append({
+                "time": ts, "instrument_id": inst,
+                "open": p, "high": p + 1.0, "low": p - 1.0, "close": p,
+                "volume": 100.0, "factor": fv,
+            })
+    data_dir = tmp_path / f"slot_{scenario}"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_csv(data_dir / "bars.csv", index=False)
+
+    cfg = load_slot_config(REPO_ROOT / "examples/declarative_crypto/slot.yaml")
+    sess_spec = {"timezone": "UTC", "weekdays": [0, 1, 2, 3, 4], "segments": [{"open": "07:00", "close": "08:00"}]}
+    instruments = ("000001.XSHE", "000002.XSHE")
+    new_cfg = dc_replace(
+        cfg,
+        slot_id=f"slot_warmup_events_{scenario}",
+        calendar=ProviderConfig("custom_sessions", {
+            "calendar_id": "syn_daily_utc", "start": str(days[0].date()), "end": str(days[-1].date()),
+            "custom_sessions": sess_spec,
+        }),
+        bar_feed=ProviderConfig("csv_files", {
+            **cfg.bar_feed.options,
+            "frequency": "1d", "timestamp_anchor": "bar_start",
+            "source_timezone": "UTC", "price_adjustment": "none",
+            "column_mapping": {
+                "time": "timestamp", "instrument_id": "instrument_id",
+                "open": "open", "high": "high", "low": "low", "close": "close",
+                "volume": "volume", "factor": "factor",
+            },
+            "paths": ["bars.csv"],
+        }),
+        universe=ProviderConfig("static", {
+            "instruments": {inst: {"asset_class": "equity", "currency": "CNY"} for inst in instruments},
+            "universes": {"main": list(instruments)},
+        }),
+        aux_features=ProviderConfig("none", {}),
+        execution_profile=ExecutionProfile("open", "close", 1, -1, "decimal", "endpoints_only", "cross_session"),
+    )
+    slot = build_slot_from_config(new_cfg, base_dir=data_dir)
+
+    class WarmupSlotPanel(FactorBase):
+        CAUSAL_VECTORIZED = True
+        WARMUP_SESSIONS = warmup_n
+
+        def _get_raw_data_for_factor(self):
+            return self._fetch_raw_data(["close", "factor"], table_name="price_data")
+
+        def calculate_factor(self, data):
+            x = data.pivot(index="date", columns="code", values="close").sort_index()
+            out = x / x.rolling(2, min_periods=1).mean()
+            if scenario == "leak_ex" and o_ex in out.index and days[23] in x.index:
+                out.loc[o_ex] = out.loc[o_ex] + x.shift(-1).loc[o_ex]
+            elif scenario == "leak_shock" and o_shock in out.index and days[29] in x.index:
+                out.loc[o_shock] = out.loc[o_shock] + x.shift(-1).loc[o_shock]
+            return out
+
+    factor = WarmupSlotPanel(
+        None, f"slot_{scenario}", str(days[warmup_n].date()), str(days[-1].date()),
+        stock_pool=list(instruments), slot=slot, data_frequency="1d", pit_enabled=False,
+    )
+    gate = verify_factor_causality(factor, use_cache=False, causal_gate_window_years="full", seed=42)
+    ex_prefix = f"event_cutoff:ex:{(w_ex if scenario == 'fallback_ex' else o_ex).date().isoformat()}"
+    shock_prefix = f"event_cutoff:shock:{o_shock.date().isoformat()}"
+    if scenario in ("clean", "fallback_ex"):
+        assert gate.ok is True, gate
+        assert any(c.startswith(ex_prefix) and c.endswith(":completed") for c in gate.checks_performed), gate.checks_performed
+        assert any(c.startswith(shock_prefix) and c.endswith(":completed") for c in gate.checks_performed), gate.checks_performed
+    elif scenario == "leak_ex":
+        assert gate.failure_reason == "lookahead_truncation_mismatch", gate
+        assert any(c.startswith(ex_prefix) and c.endswith(":completed") for c in gate.checks_performed), gate.checks_performed
+    else:
+        assert gate.failure_reason == "lookahead_truncation_mismatch", gate
+        assert any(c.startswith(shock_prefix) and c.endswith(":completed") for c in gate.checks_performed), gate.checks_performed
+
