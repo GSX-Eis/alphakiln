@@ -3308,15 +3308,12 @@ def test_warmup_sparse_events_prefer_output_window_panel_g2_7(scenario):
         class NoWarmupPanel(WarmupPanel):
             WARMUP_SESSIONS = 0
 
-        f_no = NoWarmupPanel(
-            None, "no_warmup", str(days[0].date()), str(days[-1].date()),
-            stock_pool=["A", "B"], data_bindings={}, pit_enabled=False,
-        )
-        f_yes = WarmupPanel(
-            None, "with_warmup", str(days[warmup_n].date()), str(days[-1].date()),
-            stock_pool=["A", "B"], data_bindings={}, pit_enabled=False,
-        )
+        start, end = str(days[warmup_n].date()), str(days[-1].date())
+        kwargs = dict(stock_pool=["A", "B"], data_bindings={}, pit_enabled=False)
+        f_no = NoWarmupPanel(None, "no_warmup", start, end, **kwargs)
+        f_yes = WarmupPanel(None, "with_warmup", start, end, **kwargs)
         batch = batch_verify_factor_causality([f_no, f_yes], use_cache=False)
+        assert batch.batches == 1
         r_no, r_yes = batch.results
         assert r_no.ok and r_yes.ok
         assert f"event_cutoff:ex:{w_ex.isoformat()}:completed" in r_no.checks_performed
